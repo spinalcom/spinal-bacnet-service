@@ -16,18 +16,27 @@
 	"license": "ISC",
 	"dependencies": {
 		"bacstack": "file:./lib/bacstack",
-		"dotenv": "^18.0.6",
+		"debug": "^4.4.3",
+		"dotenv": "^18.0.10",
+		"iconv-lite": "^0.4.24",
 		"lodash": "^4.18.1",
-		"node-ipc": "^12.0.0",
-		"typescript": "^6.0.2"
+		"node-ipc": "12.0.0"
 	},
 	"devDependencies": {
-		"@types/lodash": "^4.17.24",
-		"@types/node": "^25.6.0",
+		"@types/lodash": "^4.17.28",
+		"@types/node": "^24.19.4",
 		"@types/node-ipc": "^9.2.3",
-		"@types/typescript": "^0.4.29",
 		"nodemon": "^3.1.14",
-		"ts-node": "^10.9.2"
+		"ts-node": "^10.9.2",
+		"typescript": "^6.0.3"
 	},
-	"spinalDependencies": {}
+	"spinalDependencies": {},
+	"engines": {
+		"node": ">=24"
+	},
+	"overrides": {
+		"nodemon": {
+			"minimatch": "^11.0.12"
+		}
+	}
 }

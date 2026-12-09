@@ -1,13 +1,4 @@
 "use strict";
-var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
-    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
-    return new (P || (P = Promise))(function (resolve, reject) {
-        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
-        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
-        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
-        step((generator = generator.apply(thisArg, _arguments || [])).next());
-    });
-};
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -17,21 +8,21 @@ const node_test_1 = __importDefault(require("node:test"));
 const BacnetUtilities_1 = __importDefault(require("../utils/BacnetUtilities"));
 const cov_1 = require("../utils/cov");
 const constants_1 = require("../utils/constants");
-(0, node_test_1.default)("reports final timeouts for individual point reads", () => __awaiter(void 0, void 0, void 0, function* () {
+(0, node_test_1.default)("reports final timeouts for individual point reads", async () => {
     var _a;
     const utilities = BacnetUtilities_1.default;
     const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
     const originalReadProperty = utilities.readProperty;
-    utilities.deviceAcceptSegmentation = () => __awaiter(void 0, void 0, void 0, function* () { return false; });
-    utilities.readProperty = (_address, _sadr, object) => __awaiter(void 0, void 0, void 0, function* () {
+    utilities.deviceAcceptSegmentation = async () => false;
+    utilities.readProperty = async (_address, _sadr, object) => {
         if (object.instance === 2)
             throw new Error("ERR_TIMEOUT");
         if (object.instance === 3)
             return { values: [{ value: { errorClass: 2, errorCode: 5 } }] };
         return { values: [{ value: { type: 4, value: 42 } }] };
-    });
+    };
     try {
-        const result = yield BacnetUtilities_1.default._getChildrenNewValueWithMetrics({ address: "192.0.2.1", deviceId: 1, SADR: "" }, [
+        const result = await BacnetUtilities_1.default._getChildrenNewValueWithMetrics({ address: "192.0.2.1", deviceId: 1, SADR: "" }, [
             { type: 0, instance: 1 },
             { type: 0, instance: 2 },
             { type: 0, instance: 3 },
@@ -50,25 +41,23 @@ const constants_1 = require("../utils/constants");
         utilities.deviceAcceptSegmentation = originalSegmentationCheck;
         utilities.readProperty = originalReadProperty;
     }
-}));
-(0, node_test_1.default)("counts property-read fallback as retries and clears recovered timeouts", () => __awaiter(void 0, void 0, void 0, function* () {
+});
+(0, node_test_1.default)("counts property-read fallback as retries and clears recovered timeouts", async () => {
     const utilities = BacnetUtilities_1.default;
     const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
     const originalReadPropertyMultiple = utilities.readPropertyMultiple;
     const originalReadProperty = utilities.readProperty;
     const originalDeviceIsAvailable = utilities.deviceIsAvailable;
-    utilities.deviceAcceptSegmentation = () => __awaiter(void 0, void 0, void 0, function* () { return true; });
-    utilities.readPropertyMultiple = () => __awaiter(void 0, void 0, void 0, function* () {
+    utilities.deviceAcceptSegmentation = async () => true;
+    utilities.readPropertyMultiple = async () => {
         throw new Error("ERR_TIMEOUT");
-    });
-    utilities.deviceIsAvailable = () => __awaiter(void 0, void 0, void 0, function* () { return true; });
-    utilities.readProperty = (_address, _sadr, object) => __awaiter(void 0, void 0, void 0, function* () {
-        return ({
-            values: [{ value: { type: 4, value: object.instance * 10 } }],
-        });
+    };
+    utilities.deviceIsAvailable = async () => true;
+    utilities.readProperty = async (_address, _sadr, object) => ({
+        values: [{ value: { type: 4, value: object.instance * 10 } }],
     });
     try {
-        const result = yield BacnetUtilities_1.default._getChildrenNewValueWithMetrics({ address: "192.0.2.1", deviceId: 1, SADR: "" }, [
+        const result = await BacnetUtilities_1.default._getChildrenNewValueWithMetrics({ address: "192.0.2.1", deviceId: 1, SADR: "" }, [
             { type: 0, instance: 1 },
             { type: 0, instance: 2 },
         ]);
@@ -85,8 +74,8 @@ const constants_1 = require("../utils/constants");
         utilities.readProperty = originalReadProperty;
         utilities.deviceIsAvailable = originalDeviceIsAvailable;
     }
-}));
-(0, node_test_1.default)("stops scheduling point reads when repeated timeouts confirm device unavailability", () => __awaiter(void 0, void 0, void 0, function* () {
+});
+(0, node_test_1.default)("stops scheduling point reads when repeated timeouts confirm device unavailability", async () => {
     const utilities = BacnetUtilities_1.default;
     const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
     const originalReadProperty = utilities.readProperty;
@@ -94,17 +83,17 @@ const constants_1 = require("../utils/constants");
     const children = Array.from({ length: 12 }, (_, index) => ({ type: 0, instance: index + 1 }));
     let readPropertyCallCount = 0;
     let availabilityChecks = 0;
-    utilities.deviceAcceptSegmentation = () => __awaiter(void 0, void 0, void 0, function* () { return false; });
-    utilities.readProperty = () => __awaiter(void 0, void 0, void 0, function* () {
+    utilities.deviceAcceptSegmentation = async () => false;
+    utilities.readProperty = async () => {
         readPropertyCallCount++;
         throw new Error("ERR_TIMEOUT");
-    });
-    utilities.deviceIsAvailable = () => __awaiter(void 0, void 0, void 0, function* () {
+    };
+    utilities.deviceIsAvailable = async () => {
         availabilityChecks++;
         return false;
-    });
+    };
     try {
-        const result = yield BacnetUtilities_1.default._getChildrenNewValueWithMetrics({ address: "192.0.2.1", deviceId: 1, SADR: "" }, children);
+        const result = await BacnetUtilities_1.default._getChildrenNewValueWithMetrics({ address: "192.0.2.1", deviceId: 1, SADR: "" }, children);
         strict_1.default.equal(result.values, undefined);
         strict_1.default.equal(result.error, "Failed to get values for all children");
         strict_1.default.equal(availabilityChecks, 1);
@@ -118,8 +107,8 @@ const constants_1 = require("../utils/constants");
         utilities.readProperty = originalReadProperty;
         utilities.deviceIsAvailable = originalDeviceIsAvailable;
     }
-}));
-(0, node_test_1.default)("publishes explicit renewal lifecycle events for COV telemetry", () => __awaiter(void 0, void 0, void 0, function* () {
+});
+(0, node_test_1.default)("publishes explicit renewal lifecycle events for COV telemetry", async () => {
     const spinalCov = cov_1.SpinalCov.getInstance();
     const previousSubscriptions = spinalCov.monitoredSubscriptions;
     const previousSendEvent = spinalCov._sendEvent;
@@ -132,11 +121,11 @@ const constants_1 = require("../utils/constants");
         ["192.0.2.1_0_1", { ip: "192.0.2.1", object: { type: 0, instance: 1 } }],
     ]);
     spinalCov._sendEvent = (event) => events.push(event);
-    spinalCov._sendSubscribeRequestToBacnet = () => __awaiter(void 0, void 0, void 0, function* () { return undefined; });
+    spinalCov._sendSubscribeRequestToBacnet = async () => undefined;
     spinalCov._listenChangeEvent = () => undefined;
     bacnetUtilities.getClient = () => ({});
     try {
-        yield spinalCov._resubscribeToCovItems();
+        await spinalCov._resubscribeToCovItems();
         strict_1.default.deepEqual(events.map(({ eventName, operation }) => [eventName, operation]), [
             [constants_1.COV_EVENTS_NAMES.renewalStart, "renewal"],
             [constants_1.COV_EVENTS_NAMES.subscribed, "renewal"],
@@ -149,5 +138,5 @@ const constants_1 = require("../utils/constants");
         spinalCov._listenChangeEvent = previousListenChangeEvent;
         bacnetUtilities.getClient = previousGetClient;
     }
-}));
+});
 //# sourceMappingURL=communication-telemetry.test.js.map
