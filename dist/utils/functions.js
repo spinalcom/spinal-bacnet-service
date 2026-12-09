@@ -114,7 +114,7 @@ function handleBacnetRequest(data) {
 // 	});
 // }
 function isValidValue(value) {
-    return value && typeof value === "object" && "type" in value && "value" in value;
+    return !!value && typeof value === "object" && "type" in value && "value" in value;
 }
 function isValidValueArray(arr) {
     return Array.isArray(arr) && arr.every(isValidValue);
