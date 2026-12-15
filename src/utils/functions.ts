@@ -110,7 +110,7 @@ async function handleBacnetRequest(data: IBacnetRequest): Promise<IBacnetRespons
 // }
 
 export function isValidValue(value: any): value is IValidValue {
-	return value && typeof value === "object" && "type" in value && "value" in value;
+	return !!value && typeof value === "object" && "type" in value && "value" in value; // booléen strict (renvoyait null/undefined)
 }
 
 export function isValidValueArray(arr: any): arr is IValidValue[] {

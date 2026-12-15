@@ -59,9 +59,21 @@ declare class BacnetUtilitiesClass extends EventEmitter {
         [key: string]: string | boolean | number;
     }[]>;
     private _retryGetObjectDetailWithReadProperty;
-    _getObjectDetailWithReadPropertyMultiple(device: IDevice, objects: IObjectId[]): Promise<any[]>;
-    _getObjectDetailWithReadProperty(device: IDevice, objectId: IObjectId): Promise<any>;
+    _getObjectDetailWithReadPropertyMultiple(device: IDevice, objects: IObjectId[], skipAvailabilityCheck?: boolean): Promise<any[]>;
+    _getObjectDetailWithReadProperty(device: IDevice, objectId: IObjectId, skipAvailabilityCheck?: boolean): Promise<any>;
+    private _capabilityCache;
+    private readonly _CAPABILITY_TTL_MS;
+    private _capabilityKey;
+    private _getCachedCapability;
+    private _setCachedCapability;
     private deviceAcceptSegmentation;
+    /**
+     * Support de ReadPropertyMultiple, lu dans Protocol_Services_Supported (bit 14).
+     * Auparavant le choix RPM / RP reposait sur la segmentation, qui n'a rien à voir :
+     * un automate sans segmentation peut supporter RPM (et inversement).
+     * Repli sur l'ancienne heuristique si la propriété est illisible.
+     */
+    private deviceSupportsRpm;
     _getChildrenNewValue(device: IDevice, children: Array<IObjectId>): Promise<Array<{
         id: string | number;
         type: string | number;

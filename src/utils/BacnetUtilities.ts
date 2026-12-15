@@ -380,13 +380,18 @@ class BacnetUtilitiesClass extends EventEmitter {
 
 	private async _discoverDeviceByReadProperty(client: bacnet, target: { address: string; deviceId?: string | number }): Promise<IDevice | undefined> {
 		this._debug("_discoverDeviceByReadProperty", "Start fallback discovery", target);
-		const preferredDeviceId = this._toValidDeviceId(target.deviceId);
-		if (typeof preferredDeviceId === "undefined") {
-			this._debug("_discoverDeviceByReadProperty", "Fallback requires a known deviceId; provide ips[].deviceId when unicast I-Am is unavailable", { address: target.address });
-			return;
+		let resolvedDeviceId = this._toValidDeviceId(target.deviceId);
+		if (typeof resolvedDeviceId === "undefined") {
+			// deviceId inconnu : l'instance joker 4194303 est acceptée par tout équipement BACnet
+			// et renvoie son vrai Object_Identifier
+			try {
+				const data = await this._readPropertyWithClient(client, target.address, { type: ObjectTypes.OBJECT_DEVICE, instance: 4194303 }, PropertyIds.PROP_OBJECT_IDENTIFIER);
+				resolvedDeviceId = this._toValidDeviceId(data?.values?.[0]?.value?.instance);
+			} catch (error) {
+				this._debug("_discoverDeviceByReadProperty", "Wildcard device read failed", { address: target.address, error });
+			}
+			if (typeof resolvedDeviceId === "undefined") return;
 		}
-
-		const resolvedDeviceId = preferredDeviceId;
 		const deviceObjectId = { type: ObjectTypes.OBJECT_DEVICE, instance: resolvedDeviceId };
 
 		const readOptionalValue = async (propertyId: number): Promise<any> => {
@@ -563,7 +568,9 @@ class BacnetUtilitiesClass extends EventEmitter {
 			const discoveryClient = useSharedClient ? this.getClient() : new bacnet(clientOptions);
 			const devicesMap = new Map<string, IDevice>();
 			let settled = false;
+			let lastIAmAt = Date.now();
 			const onIAm = (device: any) => {
+				lastIAmAt = Date.now();
 				const key = this._toDiscoveryMapKey(device.address, device.deviceId, device.SADR);
 				this._debug("discoverDevices", "Received iAm", { address: device.address, deviceId: device.deviceId });
 				devicesMap.set(key, this._mapIAmDevice(device));
@@ -592,7 +599,9 @@ class BacnetUtilitiesClass extends EventEmitter {
 				settled = true;
 				this._debug("discoverDevices", "Finalize discovery", { devicesFound: devicesMap.size });
 
-				if (devicesMap.size === 0 && unicastTargets.length > 0) {
+				// sonde ReadProperty pour CHAQUE cible unicast qui n'a pas répondu au Who-Is
+				// (auparavant uniquement quand aucun automate n'avait répondu)
+				if (unicastTargets.length > 0) {
 					await this._fallbackUnicastDiscoveryWithReadProperty(discoveryClient, unicastTargets, devicesMap);
 				}
 
@@ -617,10 +626,21 @@ class BacnetUtilitiesClass extends EventEmitter {
 			discoveryClient.on("iAm", onIAm);
 			discoveryClient.on("error", onError);
 
-			setTimeout(() => {
-				this._debug("discoverDevices", "Discovery timeout reached", waitMs);
-				void finalize();
-			}, waitMs);
+			// Fin anticipée : dès que le réseau est calme (plus d'I-Am depuis quietMs), au lieu d'attendre
+			// systématiquement waitMs (15 s). BACNET_DISCOVERY_QUIET_MS=0 restaure l'ancien comportement.
+			const startedAt = Date.now();
+			const quietMs = Number(process.env.BACNET_DISCOVERY_QUIET_MS ?? 2000);
+			const minWaitMs = Number(process.env.BACNET_DISCOVERY_MIN_WAIT_MS ?? 2000);
+			const watcher = setInterval(() => {
+				const now = Date.now();
+				const elapsed = now - startedAt;
+				const quiet = quietMs > 0 && elapsed >= minWaitMs && now - lastIAmAt >= quietMs;
+				if (elapsed >= waitMs || quiet || settled) {
+					clearInterval(watcher);
+					this._debug("discoverDevices", quiet ? "Network quiet, finishing early" : "Discovery timeout reached", { elapsed, devices: devicesMap.size });
+					void finalize();
+				}
+			}, 200);
 
 			try {
 				if (targets.length > 0) {
@@ -819,11 +839,9 @@ class BacnetUtilitiesClass extends EventEmitter {
 		let objectLists: (IObjectId | IObjectId[])[] = [...objects];
 
 		let objectListDetails: { [key: string]: string | boolean | number }[] = [];
-		const deviceAcceptSegmentation = await this.deviceAcceptSegmentation(device);
+		const useRpm = await this.deviceSupportsRpm(device);
 
-		const callbackFunc = deviceAcceptSegmentation ? this._getObjectDetailWithReadPropertyMultiple : this._getObjectDetailWithReadProperty;
-
-		if (deviceAcceptSegmentation) {
+		if (useRpm) {
 			objectLists = lodash.chunk(objects, 10) as IObjectId[][];
 		}
 
@@ -831,10 +849,11 @@ class BacnetUtilitiesClass extends EventEmitter {
 			const object: any = objectLists.shift();
 			if (object) {
 				try {
-					const res = await callbackFunc.call(this, device, object);
+					// disponibilité déjà vérifiée ci-dessus : on n'ajoute plus un ReadProperty par paquet / par objet
+					const res = useRpm ? await this._getObjectDetailWithReadPropertyMultiple(device, object, true) : await this._getObjectDetailWithReadProperty(device, object, true);
 					objectListDetails.push(res);
 				} catch (err) {
-					if (deviceAcceptSegmentation && deviceIsAvailable) {
+					if (useRpm && deviceIsAvailable) {
 						const itemsFound = await this._retryGetObjectDetailWithReadProperty(object, device);
 						if (itemsFound.length > 0) objectListDetails.push(itemsFound);
 					}
@@ -842,7 +861,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 			}
 		}
 
-		if (deviceAcceptSegmentation) objectListDetails = lodash.flattenDeep(objectListDetails as any[]);
+		if (useRpm) objectListDetails = lodash.flattenDeep(objectListDetails as any[]);
 
 		return objectListDetails;
 	}
@@ -853,7 +872,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 
 		for (const item of items) {
 			try {
-				const res = await this._getObjectDetailWithReadProperty(device, item);
+				const res = await this._getObjectDetailWithReadProperty(device, item, true);
 				if (res) itemsFound.push(res);
 			} catch (error) {
 				totalFailedCount++;
@@ -865,12 +884,14 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return itemsFound;
 	}
 
-	public async _getObjectDetailWithReadPropertyMultiple(device: IDevice, objects: IObjectId[]): Promise<any[]> {
+	public async _getObjectDetailWithReadPropertyMultiple(device: IDevice, objects: IObjectId[], skipAvailabilityCheck: boolean = false): Promise<any[]> {
 		try {
 			const deviceAddress = this._getRequiredDeviceAddress(device);
 
-			const deviceIsAvailable = await this.deviceIsAvailable(device);
-			if (!deviceIsAvailable) throw new Error("Device is not available");
+			if (!skipAvailabilityCheck) {
+				const deviceIsAvailable = await this.deviceIsAvailable(device);
+				if (!deviceIsAvailable) throw new Error("Device is not available");
+			}
 
 			const requestArray: IRequestArray[] = objects.map((el) => ({
 				objectId: JSON.parse(JSON.stringify(el)),
@@ -896,11 +917,13 @@ class BacnetUtilitiesClass extends EventEmitter {
 		}
 	}
 
-	public async _getObjectDetailWithReadProperty(device: IDevice, objectId: IObjectId): Promise<any> {
+	public async _getObjectDetailWithReadProperty(device: IDevice, objectId: IObjectId, skipAvailabilityCheck: boolean = false): Promise<any> {
 		const deviceAddress = this._getRequiredDeviceAddress(device);
-		const deviceIsAvailable = await this.deviceIsAvailable(device);
 
-		if (!deviceIsAvailable) throw new Error("Device is not available");
+		if (!skipAvailabilityCheck) {
+			const deviceIsAvailable = await this.deviceIsAvailable(device);
+			if (!deviceIsAvailable) throw new Error("Device is not available");
+		}
 
 		const properties = [PropertyIds.PROP_OBJECT_NAME, PropertyIds.PROP_PRESENT_VALUE, PropertyIds.PROP_DESCRIPTION, PropertyIds.PROP_OBJECT_TYPE, PropertyIds.PROP_UNITS, PropertyIds.PROP_MAX_PRES_VALUE, PropertyIds.PROP_MIN_PRES_VALUE, PropertyIds.PROP_BIT_TEXT];
 
@@ -915,11 +938,33 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return itemInfo;
 	}
 
+	private _capabilityCache = new Map<string, { value: boolean; at: number }>();
+	private readonly _CAPABILITY_TTL_MS = 60 * 60 * 1000;
+
+	private _capabilityKey(kind: string, device: IDevice): string {
+		return `${kind}|${device.address}|${device.deviceId}|${JSON.stringify(device.SADR || "")}`;
+	}
+
+	private _getCachedCapability(kind: string, device: IDevice): boolean | undefined {
+		const cached = this._capabilityCache.get(this._capabilityKey(kind, device));
+		if (cached && Date.now() - cached.at < this._CAPABILITY_TTL_MS) return cached.value;
+		return undefined;
+	}
+
+	private _setCachedCapability(kind: string, device: IDevice, value: boolean): boolean {
+		this._capabilityCache.set(this._capabilityKey(kind, device), { value, at: Date.now() });
+		return value;
+	}
+
 	private async deviceAcceptSegmentation(device: IDevice): Promise<boolean> {
 		try {
 			if (!isNaN(device.segmentation as number)) {
 				return [SEGMENTATIONS.SEGMENTATION_BOTH, SEGMENTATIONS.SEGMENTATION_TRANSMIT].indexOf(device.segmentation) !== -1;
 			}
+
+			// mise en cache : auparavant la propriété était relue à CHAQUE cycle de polling
+			const cached = this._getCachedCapability("segmentation", device);
+			if (cached !== undefined) return cached;
 
 			const objectId = { type: ObjectTypes.OBJECT_DEVICE, instance: device.deviceId };
 			const propertyId = PropertyIds.PROP_SEGMENTATION_SUPPORTED;
@@ -927,7 +972,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 			const propertyName = this._getPropertyNameByCode(propertyId);
 			if (formated && propertyName) {
 				const value = formated[propertyName];
-				return [SEGMENTATIONS.SEGMENTATION_BOTH, SEGMENTATIONS.SEGMENTATION_TRANSMIT].indexOf(value) !== -1;
+				return this._setCachedCapability("segmentation", device, [SEGMENTATIONS.SEGMENTATION_BOTH, SEGMENTATIONS.SEGMENTATION_TRANSMIT].indexOf(value) !== -1);
 			}
 
 			return false;
@@ -936,10 +981,37 @@ class BacnetUtilitiesClass extends EventEmitter {
 		}
 	}
 
-	public async _getChildrenNewValue(device: IDevice, children: Array<IObjectId>): Promise<Array<{ id: string | number; type: string | number; currentValue: any }> | undefined> {
-		const deviceAcceptSegmentation = await this.deviceAcceptSegmentation(device);
+	/**
+	 * Support de ReadPropertyMultiple, lu dans Protocol_Services_Supported (bit 14).
+	 * Auparavant le choix RPM / RP reposait sur la segmentation, qui n'a rien à voir :
+	 * un automate sans segmentation peut supporter RPM (et inversement).
+	 * Repli sur l'ancienne heuristique si la propriété est illisible.
+	 */
+	private async deviceSupportsRpm(device: IDevice): Promise<boolean> {
+		const cached = this._getCachedCapability("rpm", device);
+		if (cached !== undefined) return cached;
 
-		if (deviceAcceptSegmentation) return this.getChildrenNewValueWithReadPropertyMultiple(device, children);
+		try {
+			const objectId = { type: ObjectTypes.OBJECT_DEVICE, instance: device.deviceId };
+			const data = await this.readProperty(device.address as string, device.SADR, objectId, PropertyIds.PROP_PROTOCOL_SERVICES_SUPPORTED);
+			const bits = data?.values?.[0]?.value;
+			if (bits && Array.isArray(bits.value)) {
+				const RPM_BIT = 14; // ServicesSupported.READ_PROPERTY_MULTIPLE
+				const supported = ((bits.value[RPM_BIT >> 3] || 0) & (1 << (RPM_BIT & 7))) !== 0;
+				return this._setCachedCapability("rpm", device, supported);
+			}
+		} catch (error) {
+			this._debug("deviceSupportsRpm", "Protocol_Services_Supported unreadable, falling back to segmentation", { address: device.address, deviceId: device.deviceId });
+		}
+
+		// repli non mis en cache : la segmentation a son propre cache (et une nouvelle lecture des services sera tentée)
+		return this.deviceAcceptSegmentation(device);
+	}
+
+	public async _getChildrenNewValue(device: IDevice, children: Array<IObjectId>): Promise<Array<{ id: string | number; type: string | number; currentValue: any }> | undefined> {
+		const useRpm = await this.deviceSupportsRpm(device);
+
+		if (useRpm) return this.getChildrenNewValueWithReadPropertyMultiple(device, children);
 
 		return this.getChildrenNewValueWithReadProperty(device, children);
 	}
@@ -974,8 +1046,8 @@ class BacnetUtilitiesClass extends EventEmitter {
 		let errorMessage: string | undefined;
 
 		try {
-			const deviceAcceptSegmentation = await this.deviceAcceptSegmentation(device);
-			values = deviceAcceptSegmentation ? await this.getChildrenNewValueWithReadPropertyMultiple(device, children, tracker) : await this.getChildrenNewValueWithReadProperty(device, children, tracker);
+			const useRpm = await this.deviceSupportsRpm(device);
+			values = useRpm ? await this.getChildrenNewValueWithReadPropertyMultiple(device, children, tracker) : await this.getChildrenNewValueWithReadProperty(device, children, tracker);
 		} catch (error) {
 			errorMessage = error instanceof Error ? error.message : String(error);
 		}
@@ -1389,12 +1461,21 @@ class BacnetUtilitiesClass extends EventEmitter {
 	}
 
 	private _getPossibleDataTypes(type: number | string): number[] {
-		const analogTypes = new Set([ObjectTypes.OBJECT_ANALOG_INPUT, ObjectTypes.OBJECT_ANALOG_OUTPUT, ObjectTypes.OBJECT_ANALOG_VALUE, ObjectTypes.OBJECT_MULTI_STATE_INPUT, ObjectTypes.OBJECT_MULTI_STATE_OUTPUT, ObjectTypes.OBJECT_MULTI_STATE_VALUE]);
+		const analogTypes = new Set([ObjectTypes.OBJECT_ANALOG_INPUT, ObjectTypes.OBJECT_ANALOG_OUTPUT, ObjectTypes.OBJECT_ANALOG_VALUE]);
+		const multiStateTypes = new Set([ObjectTypes.OBJECT_MULTI_STATE_INPUT, ObjectTypes.OBJECT_MULTI_STATE_OUTPUT, ObjectTypes.OBJECT_MULTI_STATE_VALUE]);
 
 		const binaryTypes = new Set([ObjectTypes.OBJECT_BINARY_INPUT, ObjectTypes.OBJECT_BINARY_OUTPUT, ObjectTypes.OBJECT_BINARY_VALUE, ObjectTypes.OBJECT_BINARY_LIGHTING_OUTPUT]);
 
+		// Present_Value d'un objet analogique est un REAL (ASHRAE 135 §12.2-12.4).
+		// L'ancien ordre UNSIGNED -> SIGNED -> REAL faisait accepter 21.5 encodé en UNSIGNED = 21
+		// par les automates tolérants : la consigne était tronquée sans erreur.
 		if (analogTypes.has(type)) {
-			return [APPLICATION_TAGS.BACNET_APPLICATION_TAG_UNSIGNED_INT, APPLICATION_TAGS.BACNET_APPLICATION_TAG_SIGNED_INT, APPLICATION_TAGS.BACNET_APPLICATION_TAG_REAL, APPLICATION_TAGS.BACNET_APPLICATION_TAG_DOUBLE];
+			return [APPLICATION_TAGS.BACNET_APPLICATION_TAG_REAL, APPLICATION_TAGS.BACNET_APPLICATION_TAG_DOUBLE, APPLICATION_TAGS.BACNET_APPLICATION_TAG_UNSIGNED_INT, APPLICATION_TAGS.BACNET_APPLICATION_TAG_SIGNED_INT];
+		}
+
+		// Present_Value d'un objet multi-états est un Unsigned
+		if (multiStateTypes.has(type)) {
+			return [APPLICATION_TAGS.BACNET_APPLICATION_TAG_UNSIGNED_INT];
 		}
 
 		if (binaryTypes.has(type)) return [APPLICATION_TAGS.BACNET_APPLICATION_TAG_ENUMERATED, APPLICATION_TAGS.BACNET_APPLICATION_TAG_BOOLEAN];

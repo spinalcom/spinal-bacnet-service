@@ -7,9 +7,11 @@ import { COV_EVENTS_NAMES } from "../utils/constants";
 test("reports final timeouts for individual point reads", async () => {
 	const utilities = BacnetUtilities as any;
 	const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
+	const originalRpmCheck = utilities.deviceSupportsRpm;
 	const originalReadProperty = utilities.readProperty;
 
 	utilities.deviceAcceptSegmentation = async () => false;
+	utilities.deviceSupportsRpm = async () => false;
 	utilities.readProperty = async (_address: string, _sadr: unknown, object: { instance: number }) => {
 		if (object.instance === 2) throw new Error("ERR_TIMEOUT");
 		if (object.instance === 3) return { values: [{ value: { errorClass: 2, errorCode: 5 } }] };
@@ -37,6 +39,7 @@ test("reports final timeouts for individual point reads", async () => {
 		assert.equal(result.values?.[0].currentValue, 42);
 	} finally {
 		utilities.deviceAcceptSegmentation = originalSegmentationCheck;
+		utilities.deviceSupportsRpm = originalRpmCheck;
 		utilities.readProperty = originalReadProperty;
 	}
 });
@@ -44,11 +47,13 @@ test("reports final timeouts for individual point reads", async () => {
 test("counts property-read fallback as retries and clears recovered timeouts", async () => {
 	const utilities = BacnetUtilities as any;
 	const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
+	const originalRpmCheck = utilities.deviceSupportsRpm;
 	const originalReadPropertyMultiple = utilities.readPropertyMultiple;
 	const originalReadProperty = utilities.readProperty;
 	const originalDeviceIsAvailable = utilities.deviceIsAvailable;
 
 	utilities.deviceAcceptSegmentation = async () => true;
+	utilities.deviceSupportsRpm = async () => true; // le choix RPM / RP repose désormais sur Protocol_Services_Supported
 	utilities.readPropertyMultiple = async () => {
 		throw new Error("ERR_TIMEOUT");
 	};
@@ -74,6 +79,7 @@ test("counts property-read fallback as retries and clears recovered timeouts", a
 		assert.equal(result.telemetry.errorsByCategory.timeout, 1);
 	} finally {
 		utilities.deviceAcceptSegmentation = originalSegmentationCheck;
+		utilities.deviceSupportsRpm = originalRpmCheck;
 		utilities.readPropertyMultiple = originalReadPropertyMultiple;
 		utilities.readProperty = originalReadProperty;
 		utilities.deviceIsAvailable = originalDeviceIsAvailable;
@@ -83,6 +89,7 @@ test("counts property-read fallback as retries and clears recovered timeouts", a
 test("stops scheduling point reads when repeated timeouts confirm device unavailability", async () => {
 	const utilities = BacnetUtilities as any;
 	const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
+	const originalRpmCheck = utilities.deviceSupportsRpm;
 	const originalReadProperty = utilities.readProperty;
 	const originalDeviceIsAvailable = utilities.deviceIsAvailable;
 	const children = Array.from({ length: 12 }, (_, index) => ({ type: 0, instance: index + 1 }));
@@ -90,6 +97,7 @@ test("stops scheduling point reads when repeated timeouts confirm device unavail
 	let availabilityChecks = 0;
 
 	utilities.deviceAcceptSegmentation = async () => false;
+	utilities.deviceSupportsRpm = async () => false;
 	utilities.readProperty = async () => {
 		readPropertyCallCount++;
 		throw new Error("ERR_TIMEOUT");
@@ -114,6 +122,7 @@ test("stops scheduling point reads when repeated timeouts confirm device unavail
 		assert.equal(result.telemetry.errorsByCategory.localError, children.length - readPropertyCallCount);
 	} finally {
 		utilities.deviceAcceptSegmentation = originalSegmentationCheck;
+		utilities.deviceSupportsRpm = originalRpmCheck;
 		utilities.readProperty = originalReadProperty;
 		utilities.deviceIsAvailable = originalDeviceIsAvailable;
 	}

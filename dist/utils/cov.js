@@ -13,16 +13,23 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.SpinalCov = void 0;
+const bacstack_1 = __importDefault(require("bacstack"));
 const BacnetUtilities_1 = __importDefault(require("./BacnetUtilities"));
 const constants_1 = require("./constants");
 const stream_1 = require("stream");
 const debug_logs_1 = require("./debug_logs");
 class SpinalCov extends stream_1.EventEmitter {
     constructor() {
+        var _a;
         super();
         this.monitoredToSocketMap = new Map();
         this.monitoredSubscriptions = new Map();
-        this.sockets = [];
+        this.sockets = new Set(); // Set : l'ancien tableau grossissait à chaque message reçu
+        this.renewalTimers = new Map();
+        // Identifiant de processus abonné : DOIT être un entier non signé (la chaîne envoyée auparavant était encodée 0)
+        this.subscriberProcessId = (process.pid * 7919 + Date.now()) % 0xfffffff;
+        // Durée de vie des abonnements (s). 0 = illimité (déconseillé : refusé par certains automates, perdu au redémarrage)
+        this.covLifetime = Math.max(0, Number((_a = process.env.BACNET_COV_LIFETIME) !== null && _a !== void 0 ? _a : 300) || 0);
         this._listenEventMessage();
         this._listenClientReset();
     }
@@ -36,7 +43,7 @@ class SpinalCov extends stream_1.EventEmitter {
         this.on("message", (_a) => __awaiter(this, [_a], void 0, function* ({ data, ipc, socket }) {
             if (!this.ipc)
                 this.ipc = ipc;
-            this.sockets.push(socket); // Store the socket for later use
+            this.sockets.add(socket); // Store the socket for later use
             switch (data.eventName) {
                 case constants_1.COV_EVENTS_NAMES.subscribe:
                     yield this._subscribeToList(data.data, socket);
@@ -79,6 +86,7 @@ class SpinalCov extends stream_1.EventEmitter {
             this.monitoredSubscriptions.set(key, data);
             return this._sendSubscribeRequestToBacnet(client, data.ip, data.object)
                 .then(() => {
+                this._scheduleRenewal(key);
                 this._sendEvent({ key, eventName: constants_1.COV_EVENTS_NAMES.subscribed, operation: "subscribe" }, socket); // Notify the client that subscription was successful
             })
                 .catch((error) => {
@@ -102,8 +110,13 @@ class SpinalCov extends stream_1.EventEmitter {
             this._removeSocketFromMonitoredKey(key, socket);
             return this._sendSubscribeRequestToBacnet(client, data.ip, data.object, true)
                 .then(() => {
-                if (!this.monitoredToSocketMap.has(key))
+                if (!this.monitoredToSocketMap.has(key)) {
                     this.monitoredSubscriptions.delete(key);
+                    const t = this.renewalTimers.get(key);
+                    if (t)
+                        clearTimeout(t);
+                    this.renewalTimers.delete(key);
+                }
                 this._sendEvent({ key, eventName: constants_1.COV_EVENTS_NAMES.unsubscribed, operation: "unsubscribe" }, socket);
             })
                 .catch((error) => {
@@ -149,11 +162,36 @@ class SpinalCov extends stream_1.EventEmitter {
             }
         });
     }
+    /** Renouvelle l'abonnement à 80 % de sa durée de vie (sinon l'automate cesse de notifier) */
+    _scheduleRenewal(key) {
+        var _a;
+        if (!this.covLifetime)
+            return;
+        const previous = this.renewalTimers.get(key);
+        if (previous)
+            clearTimeout(previous);
+        const timer = setTimeout(() => __awaiter(this, void 0, void 0, function* () {
+            const subscription = this.monitoredSubscriptions.get(key);
+            if (!subscription || !this.monitoredToSocketMap.has(key))
+                return;
+            this._sendEvent({ key, eventName: constants_1.COV_EVENTS_NAMES.renewalStart, operation: "renewal" });
+            try {
+                yield this._sendSubscribeRequestToBacnet(BacnetUtilities_1.default.getClient(), subscription.ip, subscription.object);
+                this._sendEvent({ key, eventName: constants_1.COV_EVENTS_NAMES.subscribed, operation: "renewal" });
+            }
+            catch (error) {
+                this._sendEvent({ key, eventName: constants_1.COV_EVENTS_NAMES.error, operation: "renewal", error: { message: error.message } });
+            }
+            this._scheduleRenewal(key);
+        }), this.covLifetime * 800);
+        (_a = timer.unref) === null || _a === void 0 ? void 0 : _a.call(timer);
+        this.renewalTimers.set(key, timer);
+    }
     _sendSubscribeRequestToBacnet(client, ip, object, cancel = false) {
         return new Promise((resolve, reject) => {
             try {
                 const subscribe_id = `${ip}_${object.type}_${object.instance}`;
-                client.subscribeCOV(ip, object, subscribe_id, cancel, false, 0, (err, value) => {
+                client.subscribeCOV(ip, object, this.subscriberProcessId, cancel, false, cancel ? 0 : this.covLifetime, (err, value) => {
                     if (err)
                         return reject(err);
                     resolve(subscribe_id);
@@ -167,8 +205,27 @@ class SpinalCov extends stream_1.EventEmitter {
     _listenChangeEvent(client) {
         if (client.listenerCount("covNotifyUnconfirmed") > 0)
             return; // already listening
-        client.on("covNotifyUnconfirmed", (data) => {
-            this._sendEvent({ key: data.address, eventName: constants_1.COV_EVENTS_NAMES.changed, data });
+        // La clé d'abonnement est "<ip>_<type>_<instance>" : il faut la reconstruire depuis l'objet notifié.
+        // Auparavant la clé était l'IP seule, qui ne correspond à aucune entrée de monitoredToSocketMap :
+        // les changements COV n'étaient jamais transmis à l'organ.
+        const forward = (data) => {
+            var _a;
+            const object = (_a = data === null || data === void 0 ? void 0 : data.request) === null || _a === void 0 ? void 0 : _a.monitoredObjectId;
+            if (!object)
+                return;
+            const key = `${data.address}_${object.type}_${object.instance}`;
+            this._sendEvent({ key, eventName: constants_1.COV_EVENTS_NAMES.changed, data });
+        };
+        client.on("covNotifyUnconfirmed", forward);
+        // notifications confirmées : acquitter, sinon l'automate les ré-émet puis abandonne
+        client.on("covNotify", (data) => {
+            try {
+                client.simpleAckResponse({ address: data.address }, bacstack_1.default.enum.ConfirmedServiceChoice.CONFIRMED_COV_NOTIFICATION, data.invokeId);
+            }
+            catch (error) {
+                (0, debug_logs_1.printDebugLog)("[COV] - unable to acknowledge confirmed notification", error.message);
+            }
+            forward(data);
         });
     }
     _sendEvent(data, socket) {

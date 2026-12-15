@@ -21,8 +21,10 @@ const constants_1 = require("../utils/constants");
     var _a;
     const utilities = BacnetUtilities_1.default;
     const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
+    const originalRpmCheck = utilities.deviceSupportsRpm;
     const originalReadProperty = utilities.readProperty;
     utilities.deviceAcceptSegmentation = () => __awaiter(void 0, void 0, void 0, function* () { return false; });
+    utilities.deviceSupportsRpm = () => __awaiter(void 0, void 0, void 0, function* () { return false; });
     utilities.readProperty = (_address, _sadr, object) => __awaiter(void 0, void 0, void 0, function* () {
         if (object.instance === 2)
             throw new Error("ERR_TIMEOUT");
@@ -48,16 +50,19 @@ const constants_1 = require("../utils/constants");
     }
     finally {
         utilities.deviceAcceptSegmentation = originalSegmentationCheck;
+        utilities.deviceSupportsRpm = originalRpmCheck;
         utilities.readProperty = originalReadProperty;
     }
 }));
 (0, node_test_1.default)("counts property-read fallback as retries and clears recovered timeouts", () => __awaiter(void 0, void 0, void 0, function* () {
     const utilities = BacnetUtilities_1.default;
     const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
+    const originalRpmCheck = utilities.deviceSupportsRpm;
     const originalReadPropertyMultiple = utilities.readPropertyMultiple;
     const originalReadProperty = utilities.readProperty;
     const originalDeviceIsAvailable = utilities.deviceIsAvailable;
     utilities.deviceAcceptSegmentation = () => __awaiter(void 0, void 0, void 0, function* () { return true; });
+    utilities.deviceSupportsRpm = () => __awaiter(void 0, void 0, void 0, function* () { return true; }); // le choix RPM / RP repose désormais sur Protocol_Services_Supported
     utilities.readPropertyMultiple = () => __awaiter(void 0, void 0, void 0, function* () {
         throw new Error("ERR_TIMEOUT");
     });
@@ -81,6 +86,7 @@ const constants_1 = require("../utils/constants");
     }
     finally {
         utilities.deviceAcceptSegmentation = originalSegmentationCheck;
+        utilities.deviceSupportsRpm = originalRpmCheck;
         utilities.readPropertyMultiple = originalReadPropertyMultiple;
         utilities.readProperty = originalReadProperty;
         utilities.deviceIsAvailable = originalDeviceIsAvailable;
@@ -89,12 +95,14 @@ const constants_1 = require("../utils/constants");
 (0, node_test_1.default)("stops scheduling point reads when repeated timeouts confirm device unavailability", () => __awaiter(void 0, void 0, void 0, function* () {
     const utilities = BacnetUtilities_1.default;
     const originalSegmentationCheck = utilities.deviceAcceptSegmentation;
+    const originalRpmCheck = utilities.deviceSupportsRpm;
     const originalReadProperty = utilities.readProperty;
     const originalDeviceIsAvailable = utilities.deviceIsAvailable;
     const children = Array.from({ length: 12 }, (_, index) => ({ type: 0, instance: index + 1 }));
     let readPropertyCallCount = 0;
     let availabilityChecks = 0;
     utilities.deviceAcceptSegmentation = () => __awaiter(void 0, void 0, void 0, function* () { return false; });
+    utilities.deviceSupportsRpm = () => __awaiter(void 0, void 0, void 0, function* () { return false; });
     utilities.readProperty = () => __awaiter(void 0, void 0, void 0, function* () {
         readPropertyCallCount++;
         throw new Error("ERR_TIMEOUT");
@@ -115,6 +123,7 @@ const constants_1 = require("../utils/constants");
     }
     finally {
         utilities.deviceAcceptSegmentation = originalSegmentationCheck;
+        utilities.deviceSupportsRpm = originalRpmCheck;
         utilities.readProperty = originalReadProperty;
         utilities.deviceIsAvailable = originalDeviceIsAvailable;
     }

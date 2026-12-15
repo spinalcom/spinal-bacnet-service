@@ -17,6 +17,9 @@ export declare class SpinalCov extends EventEmitter {
     monitoredToSocketMap: Map<string, net.Socket[]>;
     private monitoredSubscriptions;
     private sockets;
+    private renewalTimers;
+    private readonly subscriberProcessId;
+    private readonly covLifetime;
     private constructor();
     static getInstance(): SpinalCov;
     private _listenEventMessage;
@@ -28,6 +31,8 @@ export declare class SpinalCov extends EventEmitter {
     private _removeSocketFromMonitoredKey;
     private _listenClientReset;
     private _resubscribeToCovItems;
+    /** Renouvelle l'abonnement à 80 % de sa durée de vie (sinon l'automate cesse de notifier) */
+    private _scheduleRenewal;
     private _sendSubscribeRequestToBacnet;
     private _listenChangeEvent;
     private _sendEvent;
