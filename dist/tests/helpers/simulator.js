@@ -122,12 +122,21 @@ class SimDevice {
                     return [{ type: T.UNSIGNED_INTEGER, value: 7 }];
                 case P.PROTOCOL_SERVICES_SUPPORTED:
                     return [{ type: T.BIT_STRING, value: this.servicesBits() }];
-                case P.OBJECT_LIST:
+                case P.OBJECT_LIST: {
+                    const quirks = this.cfg.objectListQuirks || [];
                     if (index === 0)
-                        return [{ type: T.UNSIGNED_INTEGER, value: objList.length }];
-                    if (index !== undefined && index !== 0xffffffff)
-                        return objList[index - 1] ? [objList[index - 1]] : null;
+                        return quirks.includes("noCount") ? null : [{ type: T.UNSIGNED_INTEGER, value: objList.length }];
+                    if (index !== undefined && index !== 0xffffffff) {
+                        if (objList[index - 1])
+                            return [objList[index - 1]];
+                        if (quirks.includes("repeatLast"))
+                            return [objList[objList.length - 1]];
+                        if (quirks.includes("emptyAfterEnd"))
+                            return [];
+                        return null;
+                    }
                     return objList;
+                }
                 case P.LOCAL_DATE:
                     return [{ type: T.DATE, value: new Date() }];
                 case P.LOCAL_TIME:

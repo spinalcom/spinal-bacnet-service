@@ -20,4 +20,6 @@ __exportStar(require("./constants"), exports);
 __exportStar(require("./cov"), exports);
 __exportStar(require("./functions"), exports);
 __exportStar(require("./GlobalVariables"), exports);
+__exportStar(require("./requestContext"), exports);
+__exportStar(require("./requestScheduler"), exports);
 //# sourceMappingURL=index.js.map

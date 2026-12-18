@@ -30,6 +30,13 @@ export interface SimDeviceConfig {
     segmentation?: number;
     responseDelayMs?: number;
     objects?: SimObject[];
+    /**
+     * Comportements non conformes observés sur site pour Object_List lu par index :
+     *  - noCount     : l'index 0 (longueur) est refusé ;
+     *  - repeatLast  : un index hors limites renvoie le dernier élément au lieu d'une erreur ;
+     *  - emptyAfterEnd : un index hors limites renvoie une liste vide.
+     */
+    objectListQuirks?: Array<"noCount" | "repeatLast" | "emptyAfterEnd">;
 }
 export declare class SimDevice {
     cfg: SimDeviceConfig;

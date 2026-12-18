@@ -68,7 +68,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.BacnetUtilities = void 0;
+exports.BacnetUtilities = exports.DeviceLostError = void 0;
 const lodash = __importStar(require("lodash"));
 const bacstack_1 = __importDefault(require("bacstack"));
 const GlobalVariables_1 = require("./GlobalVariables");
@@ -79,6 +79,7 @@ const functions_1 = require("./functions");
 const debug_logs_1 = require("./debug_logs");
 const node_perf_hooks_1 = require("node:perf_hooks");
 const node_child_process_1 = require("node:child_process");
+const requestContext_1 = require("./requestContext");
 function pingHost(host) {
     return new Promise((resolve, reject) => {
         const args = process.platform === "win32" ? ["-n", "1", "-w", "2000", host] : process.platform === "darwin" ? ["-n", "-c", "1", "-W", "2000", host] : ["-n", "-c", "1", "-W", "2", host];
@@ -116,6 +117,18 @@ function pingHost(host) {
             });
         });
     });
+}
+/** L'automate ne répond plus en cours de lecture : la lecture entière s'arrête. */
+class DeviceLostError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "DeviceLostError";
+    }
+}
+exports.DeviceLostError = DeviceLostError;
+/** erreurs qui arrêtent toute la lecture (annulation, automate perdu), au contraire d'un objet illisible */
+function isFatalReadError(error) {
+    return (error === null || error === void 0 ? void 0 : error.name) === "RequestCancelledError" || (error === null || error === void 0 ? void 0 : error.name) === "DeviceLostError";
 }
 class BacnetUtilitiesClass extends node_events_1.EventEmitter {
     _debug(scope, message, data) {
@@ -374,16 +387,17 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
     }
     _filterUnresponsiveDiscoveredDevices(client, devicesMap) {
         return __awaiter(this, void 0, void 0, function* () {
-            for (const [key, device] of Array.from(devicesMap.entries())) {
+            yield this._runWithConcurrency(Array.from(devicesMap.entries()), this._DISCOVERY_PROBE_CONCURRENCY, (_a) => __awaiter(this, [_a], void 0, function* ([key, device]) {
+                (0, requestContext_1.throwIfCancelled)();
                 const name = yield this._ensureDiscoveredDeviceName(client, device);
                 if (!this._isValidDeviceName(name)) {
                     this._debug("_filterUnresponsiveDiscoveredDevices", "Dropping device with empty name", { address: device.address, deviceId: device.deviceId });
                     devicesMap.delete(key);
-                    continue;
+                    return;
                 }
                 device.name = name;
                 devicesMap.set(key, device);
-            }
+            }));
         });
     }
     _discoverDeviceByReadProperty(client, target) {
@@ -437,27 +451,46 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             return device;
         });
     }
+    /**
+     * Sonde ReadProperty des cibles unicast qui n'ont pas répondu au Who-Is.
+     * Auparavant séquentielle : ~6 s par adresse muette, soit plus de 7 min pour 70 adresses.
+     * Maintenant par lots de _DISCOVERY_PROBE_CONCURRENCY, avec progression et arrêt sur annulation.
+     */
     _fallbackUnicastDiscoveryWithReadProperty(client, targets, devicesMap) {
         return __awaiter(this, void 0, void 0, function* () {
-            this._debug("_fallbackUnicastDiscoveryWithReadProperty", "Starting unicast fallback for targets", targets.length);
-            for (const target of targets) {
-                if (!target.address)
-                    continue;
-                const foundByWhoIs = Array.from(devicesMap.values()).some((device) => device.address === target.address);
-                if (foundByWhoIs)
-                    continue;
+            const answered = new Set(Array.from(devicesMap.values()).map((device) => device.address));
+            const pending = targets.filter((target) => target.address && !answered.has(target.address));
+            this._debug("_fallbackUnicastDiscoveryWithReadProperty", "Starting unicast fallback for targets", pending.length);
+            let done = 0;
+            (0, requestContext_1.reportProgress)({ stage: "discoveryProbe", done, total: pending.length });
+            yield this._runWithConcurrency(pending, this._DISCOVERY_PROBE_CONCURRENCY, (target) => __awaiter(this, void 0, void 0, function* () {
+                (0, requestContext_1.throwIfCancelled)();
                 try {
                     const discovered = yield this._discoverDeviceByReadProperty(client, target);
-                    if (!discovered)
-                        continue;
-                    const key = `${discovered.address || ""}_${discovered.deviceId || ""}_`;
-                    devicesMap.set(key, discovered);
-                    this._debug("_fallbackUnicastDiscoveryWithReadProperty", "Discovered by readProperty", { target: target.address, deviceId: discovered.deviceId });
+                    if (discovered) {
+                        const key = `${discovered.address || ""}_${discovered.deviceId || ""}_`;
+                        devicesMap.set(key, discovered);
+                        this._debug("_fallbackUnicastDiscoveryWithReadProperty", "Discovered by readProperty", { target: target.address, deviceId: discovered.deviceId });
+                    }
                 }
                 catch (error) {
                     this._debug("_fallbackUnicastDiscoveryWithReadProperty", `Fallback failed for ${target.address}`, error);
                 }
-            }
+                (0, requestContext_1.reportProgress)({ stage: "discoveryProbe", done: ++done, total: pending.length });
+            }));
+        });
+    }
+    /** Exécute worker sur chaque élément, au plus `concurrency` à la fois ; la première erreur interrompt les suivants. */
+    _runWithConcurrency(items, concurrency, worker) {
+        return __awaiter(this, void 0, void 0, function* () {
+            let next = 0;
+            const run = () => __awaiter(this, void 0, void 0, function* () {
+                while (next < items.length) {
+                    const item = items[next++];
+                    yield worker(item);
+                }
+            });
+            yield Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, run));
         });
     }
     _getRequiredDeviceAddress(device) {
@@ -527,6 +560,20 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
         this._DISCOVERY_WAIT_MS = 15 * 1000;
         this._POINT_READ_CONCURRENCY = 8;
         this._TIMEOUTS_BEFORE_DEVICE_CHECK = 3;
+        /** borne de sécurité de la lecture élément par élément (aucun automate réel n'en approche) */
+        this._MAX_OBJECT_LIST_ITEMS = Number.parseInt(process.env.BACNET_MAX_OBJECT_LIST_ITEMS || "", 10) || 20000;
+        /** au-delà de cette proportion d'éléments illisibles, la liste est considérée comme non fiable */
+        this._MAX_FRAGMENT_FAILURE_RATIO = 0.2;
+        /**
+         * Automate perdu en cours de lecture : après un paquet ou un objet illisible (chacun coûte déjà plusieurs
+         * délais réseau), ou après quelques éléments d'Object_List illisibles de suite, on revérifie qu'il répond
+         * (une lecture, immédiate s'il est en ligne) ; s'il ne répond plus, la lecture s'arrête au lieu d'enchaîner
+         * les délais réseau jusqu'au plafond de la requête.
+         */
+        this._LOST_DEVICE_DETAIL_STEPS = 1;
+        this._LOST_DEVICE_LIST_ITEMS = 3;
+        /** nombre de cibles sondées en parallèle à la fin d'une découverte unicast */
+        this._DISCOVERY_PROBE_CONCURRENCY = Number.parseInt(process.env.BACNET_DISCOVERY_PROBE_CONCURRENCY || "", 10) || 8;
         this._capabilityCache = new Map();
         this._CAPABILITY_TTL_MS = 60 * 60 * 1000;
     }
@@ -609,13 +656,21 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
                     return;
                 settled = true;
                 this._debug("discoverDevices", "Finalize discovery", { devicesFound: devicesMap.size });
-                // sonde ReadProperty pour CHAQUE cible unicast qui n'a pas répondu au Who-Is
-                // (auparavant uniquement quand aucun automate n'avait répondu)
-                if (unicastTargets.length > 0) {
-                    yield this._fallbackUnicastDiscoveryWithReadProperty(discoveryClient, unicastTargets, devicesMap);
+                try {
+                    // sonde ReadProperty pour CHAQUE cible unicast qui n'a pas répondu au Who-Is
+                    // (auparavant uniquement quand aucun automate n'avait répondu)
+                    if (unicastTargets.length > 0) {
+                        yield this._fallbackUnicastDiscoveryWithReadProperty(discoveryClient, unicastTargets, devicesMap);
+                    }
+                    if (devicesMap.size > 0) {
+                        yield this._filterUnresponsiveDiscoveredDevices(discoveryClient, devicesMap);
+                    }
                 }
-                if (devicesMap.size > 0) {
-                    yield this._filterUnresponsiveDiscoveredDevices(discoveryClient, devicesMap);
+                catch (error) {
+                    // annulation / échéance : auparavant une erreur ici laissait la promesse sans réponse
+                    cleanup();
+                    reject(error);
+                    return;
                 }
                 cleanup();
                 this._debug("discoverDevices", "Discovery finished", { devicesFound: devicesMap.size });
@@ -638,6 +693,12 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             const quietMs = Number((_a = process.env.BACNET_DISCOVERY_QUIET_MS) !== null && _a !== void 0 ? _a : 2000);
             const minWaitMs = Number((_b = process.env.BACNET_DISCOVERY_MIN_WAIT_MS) !== null && _b !== void 0 ? _b : 2000);
             const watcher = setInterval(() => {
+                var _a;
+                if ((_a = (0, requestContext_1.currentRequest)()) === null || _a === void 0 ? void 0 : _a.cancelled) {
+                    clearInterval(watcher);
+                    fail(new Error("discoverDevices: request cancelled"));
+                    return;
+                }
                 const now = Date.now();
                 const elapsed = now - startedAt;
                 const quiet = quietMs > 0 && elapsed >= minWaitMs && now - lastIAmAt >= quietMs;
@@ -775,6 +836,7 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
     ////////////////////////////////////////////////////////////////
     _getDeviceObjectList(device_1, SENSOR_TYPES_1) {
         return __awaiter(this, arguments, void 0, function* (device, SENSOR_TYPES, getListUsingFragment = false) {
+            (0, requestContext_1.reportProgress)({ stage: "objectList" });
             const deviceIsAvailable = yield this.deviceIsAvailable(device);
             if (!deviceIsAvailable)
                 throw new Error("Device is not available");
@@ -783,46 +845,145 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             const deviceAddress = this._getRequiredDeviceAddress(device);
             const deviceAcceptSegmentation = yield this.deviceAcceptSegmentation(device);
             try {
+                (0, requestContext_1.throwIfCancelled)();
                 if (getListUsingFragment)
                     throw new Error("reason:4"); // Force to use fragment method;
                 values = yield this._readDeviceObjectList(device, objectId, deviceAddress, deviceAcceptSegmentation);
             }
             catch (error) {
+                if ((error === null || error === void 0 ? void 0 : error.name) === "RequestCancelledError")
+                    throw error;
                 values = yield this._recoverDeviceObjectListFromError(error, device, objectId, deviceAddress, deviceAcceptSegmentation);
             }
             // If values is still undefined or empty after trying both methods, throw an error
             if (typeof values === "undefined" || !(values === null || values === void 0 ? void 0 : values.length))
                 throw new Error("No values found");
-            return values.filter((item) => SENSOR_TYPES.indexOf(item.value.type) !== -1);
+            const types = (SENSOR_TYPES || []).map(Number);
+            return values.filter((item) => (item === null || item === void 0 ? void 0 : item.value) && typeof item.value === "object" && types.indexOf(Number(item.value.type)) !== -1);
         });
     }
+    /**
+     * Lecture de Object_List élément par élément (automates sans segmentation, listes trop longues).
+     *
+     * Avant : boucle `while (!finish)` arrêtée uniquement par une erreur de l'automate. Un automate qui
+     * répond à un index hors limites par une liste vide ou en répétant le dernier élément faisait tourner
+     * la lecture indéfiniment (et l'organ attendait 5 min une réponse qui ne venait jamais).
+     *
+     * Maintenant : l'index 0 donne la longueur N (norme BACnet), puis on lit exactement 1..N, chaque
+     * élément avec une nouvelle tentative. Si la longueur est illisible, repli sur l'ancienne méthode
+     * mais bornée : arrêt sur erreur, réponse vide, élément répété ou borne de sécurité atteinte.
+     * La progression est remontée à l'organ et la lecture s'interrompt si la requête est annulée.
+     */
     getItemListByFragment(device, objectId) {
         return __awaiter(this, void 0, void 0, function* () {
-            const bacnetItemsFound = [];
-            let index = 1;
-            let finish = false;
             const deviceAddress = this._getRequiredDeviceAddress(device);
-            while (!finish) {
-                try {
-                    const clientOptions = { arrayIndex: index };
-                    const value = yield this.readProperty(deviceAddress, device.SADR, objectId, GlobalVariables_1.PropertyIds.PROP_OBJECT_LIST, clientOptions);
-                    if (value) {
-                        index++;
-                        bacnetItemsFound.push(...value.values);
-                    }
-                    else {
-                        finish = true;
-                    }
-                }
-                catch (err) {
-                    if (bacnetItemsFound.length === 0) {
-                        throw err;
-                    }
-                    // Some devices end indexed reads with an error once the last element is reached.
-                    finish = true;
-                }
+            const length = yield this._readObjectListLength(device, deviceAddress, objectId);
+            if (length !== undefined)
+                return this._readObjectListByIndex(device, deviceAddress, objectId, length);
+            return this._readObjectListUntilEnd(device, deviceAddress, objectId);
+        });
+    }
+    _readObjectListLength(device, deviceAddress, objectId) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b;
+            try {
+                (0, requestContext_1.throwIfCancelled)();
+                const data = yield this.readProperty(deviceAddress, device.SADR, objectId, GlobalVariables_1.PropertyIds.PROP_OBJECT_LIST, { arrayIndex: 0 });
+                const raw = (_b = (_a = data === null || data === void 0 ? void 0 : data.values) === null || _a === void 0 ? void 0 : _a[0]) === null || _b === void 0 ? void 0 : _b.value;
+                const length = typeof raw === "object" && raw !== null ? Number(raw.value) : Number(raw);
+                if (Number.isInteger(length) && length >= 0 && length <= this._MAX_OBJECT_LIST_ITEMS)
+                    return length;
+                this._debug("getItemListByFragment", "Unexpected Object_List length, falling back to bounded iteration", { address: deviceAddress, raw });
             }
-            return bacnetItemsFound;
+            catch (error) {
+                if ((error === null || error === void 0 ? void 0 : error.name) === "RequestCancelledError")
+                    throw error;
+                this._debug("getItemListByFragment", "Object_List length unreadable, falling back to bounded iteration", { address: deviceAddress, error: error === null || error === void 0 ? void 0 : error.message });
+            }
+            return undefined;
+        });
+    }
+    _readObjectListItem(device, deviceAddress, objectId, index) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const data = yield this.readProperty(deviceAddress, device.SADR, objectId, GlobalVariables_1.PropertyIds.PROP_OBJECT_LIST, { arrayIndex: index });
+            return Array.isArray(data === null || data === void 0 ? void 0 : data.values) ? data.values : [];
+        });
+    }
+    _readObjectListByIndex(device, deviceAddress, objectId, length) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const items = [];
+            let failed = 0;
+            let consecutiveFailures = 0;
+            for (let index = 1; index <= length; index++) {
+                (0, requestContext_1.throwIfCancelled)();
+                let values;
+                for (let attempt = 0; attempt < 2 && values === undefined; attempt++) {
+                    try {
+                        values = yield this._readObjectListItem(device, deviceAddress, objectId, index);
+                    }
+                    catch (error) {
+                        if ((error === null || error === void 0 ? void 0 : error.name) === "RequestCancelledError")
+                            throw error;
+                        if (attempt === 1)
+                            failed++;
+                    }
+                }
+                if (values) {
+                    items.push(...values);
+                    consecutiveFailures = 0;
+                }
+                else
+                    consecutiveFailures = yield this._checkDeviceAfterFailures(device, ++consecutiveFailures, this._LOST_DEVICE_LIST_ITEMS, "Object_List");
+                (0, requestContext_1.reportProgress)({ stage: "objectList", done: index, total: length, failed: values === undefined });
+            }
+            if (length > 0 && failed / length > this._MAX_FRAGMENT_FAILURE_RATIO) {
+                throw new Error(`Object_List: ${failed}/${length} items unreadable`);
+            }
+            if (failed)
+                this._debug("getItemListByFragment", "Some Object_List items were unreadable", { address: deviceAddress, failed, length });
+            return this._dedupeObjectList(items);
+        });
+    }
+    _readObjectListUntilEnd(device, deviceAddress, objectId) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const items = [];
+            let previousKey = "";
+            for (let index = 1; index <= this._MAX_OBJECT_LIST_ITEMS; index++) {
+                (0, requestContext_1.throwIfCancelled)();
+                let values;
+                try {
+                    values = yield this._readObjectListItem(device, deviceAddress, objectId, index);
+                }
+                catch (error) {
+                    if ((error === null || error === void 0 ? void 0 : error.name) === "RequestCancelledError")
+                        throw error;
+                    if (items.length === 0)
+                        throw error;
+                    break; // la plupart des automates répondent par une erreur après le dernier élément
+                }
+                if (values.length === 0)
+                    break; // réponse vide : fin de liste
+                const key = JSON.stringify(values.map((v) => v === null || v === void 0 ? void 0 : v.value));
+                if (key === previousKey)
+                    break; // automate qui répète le dernier élément
+                previousKey = key;
+                items.push(...values);
+                (0, requestContext_1.reportProgress)({ stage: "objectList", done: index });
+            }
+            return this._dedupeObjectList(items);
+        });
+    }
+    _dedupeObjectList(items) {
+        const seen = new Set();
+        return items.filter((item) => {
+            const value = item === null || item === void 0 ? void 0 : item.value;
+            if (!value || typeof value !== "object")
+                return false;
+            const key = `${value.type}:${value.instance}`;
+            if (seen.has(key))
+                return false;
+            seen.add(key);
+            return true;
         });
     }
     ////////////////////////////////////////////////////////////////
@@ -839,26 +1000,63 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             if (useRpm) {
                 objectLists = lodash.chunk(objects, 10);
             }
+            const total = objects.length;
+            let done = 0;
+            (0, requestContext_1.reportProgress)({ stage: "objectDetail", done, total });
+            // échecs de suite : un paquet (ou un objet) illisible est sauté, mais un automate perdu arrête la lecture
+            let consecutiveFailures = 0;
+            const threshold = this._LOST_DEVICE_DETAIL_STEPS;
             while (objectLists.length > 0) {
+                (0, requestContext_1.throwIfCancelled)();
                 const object = objectLists.shift();
+                done += Array.isArray(object) ? object.length : 1;
+                let ok = false;
                 if (object) {
                     try {
                         // disponibilité déjà vérifiée ci-dessus : on n'ajoute plus un ReadProperty par paquet / par objet
                         const res = useRpm ? yield this._getObjectDetailWithReadPropertyMultiple(device, object, true) : yield this._getObjectDetailWithReadProperty(device, object, true);
                         objectListDetails.push(res);
+                        ok = true;
                     }
                     catch (err) {
-                        if (useRpm && deviceIsAvailable) {
-                            const itemsFound = yield this._retryGetObjectDetailWithReadProperty(object, device);
-                            if (itemsFound.length > 0)
-                                objectListDetails.push(itemsFound);
+                        if (isFatalReadError(err))
+                            throw err;
+                        if (useRpm) {
+                            try {
+                                // avant : un paquet entièrement illisible faisait échouer toute la lecture
+                                const itemsFound = yield this._retryGetObjectDetailWithReadProperty(object, device);
+                                if (itemsFound.length > 0)
+                                    objectListDetails.push(itemsFound);
+                                ok = true;
+                            }
+                            catch (retryError) {
+                                if (isFatalReadError(retryError))
+                                    throw retryError;
+                            }
                         }
                     }
                 }
+                if (ok)
+                    consecutiveFailures = 0;
+                else
+                    consecutiveFailures = yield this._checkDeviceAfterFailures(device, ++consecutiveFailures, threshold, "object detail");
+                // un pas en échec signale la progression sans repousser l'échéance de la requête
+                (0, requestContext_1.reportProgress)({ stage: "objectDetail", done, total, failed: !ok });
             }
             if (useRpm)
                 objectListDetails = lodash.flattenDeep(objectListDetails);
             return objectListDetails;
+        });
+    }
+    /** Rend le compteur d'échecs : remis à zéro si l'automate répond encore, sinon la lecture s'arrête. */
+    _checkDeviceAfterFailures(device, failures, threshold, stage) {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (failures < threshold)
+                return failures;
+            (0, requestContext_1.throwIfCancelled)();
+            if (yield this.deviceIsAvailable(device))
+                return 0;
+            throw new DeviceLostError(`Device is not available (${stage} stopped after ${failures} consecutive failure(s))`);
         });
     }
     _retryGetObjectDetailWithReadProperty(items, device) {
@@ -866,6 +1064,7 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             const itemsFound = [];
             let totalFailedCount = 0;
             for (const item of items) {
+                (0, requestContext_1.throwIfCancelled)();
                 try {
                     const res = yield this._getObjectDetailWithReadProperty(device, item, true);
                     if (res)
@@ -873,6 +1072,9 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
                 }
                 catch (error) {
                     totalFailedCount++;
+                    // paquet en échec puis premier objet aussi : l'automate a peut-être disparu, inutile de tenter les 9 autres
+                    if (totalFailedCount === 1 && itemsFound.length === 0)
+                        yield this._checkDeviceAfterFailures(device, 1, 1, "object detail");
                 }
             }
             if (totalFailedCount === items.length)

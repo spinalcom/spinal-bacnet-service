@@ -1,5 +1,40 @@
 # Changelog
 
+## Non publié
+
+### Plus de délai dépassé sur une requête encore en cours
+- Requête en file d'attente : le service envoie maintenant un signal de vie toutes les `BACNET_SERVICE_HEARTBEAT_MS` (10 s) avec sa position. Avant, rien n'était envoyé entre la mise en file et le démarrage : l'organ, sans nouvelles depuis 60 s, abandonnait une requête qui attendait simplement son tour (lectures lourdes en série sur un même automate ou un même routeur MS/TP).
+- Échéance glissante : chaque étape de progression (liste d'objets, détail des objets, découverte…) repousse l'échéance de `timeoutMs`. Seule une requête qui n'avance plus expire. Plafond : `BACNET_SERVICE_MAX_RUN_MS` (2 h par défaut). Avant, une longue récupération des points était coupée à l'échéance fixe (15 min) alors qu'elle avançait encore.
+- Lectures lourdes en file : leur attente a sa propre limite, `BACNET_SERVICE_BULK_QUEUE_TIMEOUT_MS` (1 h par défaut). Elles sont sérialisées par automate ou par routeur et limitées à 4 en tout : avec la création des points au démarrage et une lecture des objets lancée depuis le Studio, une requête pouvait attendre plus de 5 min et était rejetée alors que rien n'était bloqué. Les autres requêtes gardent `BACNET_SERVICE_QUEUE_TIMEOUT_MS` (5 min).
+- Automate perdu en cours de lecture : après un paquet ou un objet illisible (et après 3 éléments d'Object_List illisibles de suite), le service revérifie que l'automate répond. S'il ne répond plus, la lecture s'arrête avec « Device is not available » au lieu d'enchaîner les délais réseau. Un pas en échec signale la progression sans repousser l'échéance : sans cette règle, l'échéance glissante laissait une lecture sur un automate perdu tourner jusqu'au plafond de 2 h.
+- Correction : un paquet de 10 objets entièrement illisible (après la relecture objet par objet) faisait échouer tout le détail des objets. Il est maintenant sauté et les autres objets sont rendus.
+- Tests : signal de vie en file, échéance glissante et plafond, pas en échec, limite d'attente des lectures lourdes, paquet illisible, automate perdu en cours de lecture. 33 tests sur 33.
+
+### Lectures lourdes derrière un routeur MS/TP
+- Le verrou « une lecture lourde à la fois » porte sur le routeur (adresse IP) pour les automates MS/TP (SADR renseigné), et non plus sur chaque automate : un bus MS/TP ne supporte pas plusieurs inventaires en parallèle.
+
+### Correction : lecture des objets qui tournait à l'infini
+- `getItemListByFragment` lit d'abord la longueur d'Object_List (index 0), puis exactement les éléments 1..N, avec une nouvelle tentative par élément. Avant, la boucle `while (!finish)` ne s'arrêtait que sur une erreur de l'automate. Un automate qui répond à un index hors limites par une liste vide ou en répétant le dernier élément la faisait tourner sans fin : sur le simulateur, plus de 209 000 lectures en 5 s pour 11 objets.
+- Si la longueur est illisible, repli sur l'ancienne méthode, mais bornée : arrêt sur erreur, réponse vide, élément répété ou `BACNET_MAX_OBJECT_LIST_ITEMS` (20 000). Les doublons sont retirés.
+- `_getDeviceObjectList` ignore les éléments mal formés au lieu de planter.
+
+### Communication avec l'organ (protocole IPC 2, rétrocompatible)
+- **Ordonnanceur** (`requestScheduler.ts`). Files par priorité : écriture, puis lectures courtes, puis lectures lourdes et découvertes. La concurrence est bornée (`BACNET_SERVICE_MAX_CONCURRENT`, 24). Un automate n'a qu'une lecture lourde à la fois, et le service au plus `BACNET_SERVICE_MAX_BULK` (4) au total. Les lectures de supervision ne sont pas bloquées pendant une lecture d'inventaire.
+- **Échéance par requête** : `timeoutMs` est envoyé par l'organ, avec des valeurs par défaut par file. L'attente en file est limitée (`BACNET_SERVICE_QUEUE_TIMEOUT_MS`, 5 min). Une requête expirée s'arrête au prochain point de contrôle, et une réponse d'erreur est envoyée même si la fonction ne rend jamais la main.
+- **Annulation** : message `bacnet_cancel` de l'organ. Les requêtes d'un organ sont annulées à sa déconnexion.
+- **Progression et battement de cœur** : message `bacnet_progress_<id>`, avec les étapes `objectList`, `objectDetail` et `discoveryProbe`, plus un battement toutes les 10 s (`BACNET_SERVICE_HEARTBEAT_MS`).
+- **Mutualisation** : une lecture identique déjà en cours est partagée au lieu d'être relancée.
+- **Poignée de main** : `__hello` renvoie le protocole, la version et les capacités. `__health` renvoie l'état des files.
+- Seules les méthodes publiques et les `_getXxx` historiques sont appelables à distance.
+- Un organ ancien (sans `timeoutMs`) fonctionne toujours, avec les échéances par défaut.
+
+### Découverte
+- Les cibles unicast muettes sont sondées par lots de 8 (`BACNET_DISCOVERY_PROBE_CONCURRENCY`), au lieu d'une à une (environ 6 s par adresse, plus de 7 min pour 70 adresses). La progression est remontée et la découverte s'arrête si elle est annulée.
+- Une erreur pendant la sonde rejette la découverte. Avant, la promesse restait sans réponse.
+
+### Tests
+- Nouveau `src/tests/object-list-and-scheduler.test.ts` (11 tests). Le simulateur reçoit l'option `objectListQuirks` (`noCount`, `repeatLast`, `emptyAfterEnd`). 26 tests sur 26.
+
 ## 1.3.0 — 2026-12-15
 
 ### Corrections

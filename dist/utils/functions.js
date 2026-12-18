@@ -13,11 +13,14 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.launchBacnetService = launchBacnetService;
+exports.getRequestScheduler = getRequestScheduler;
+exports.handleBacnetRequest = handleBacnetRequest;
 exports.isValidValue = isValidValue;
 exports.isValidValueArray = isValidValueArray;
 exports.sendBroadcast = sendBroadcast;
 const node_ipc_1 = __importDefault(require("node-ipc"));
 const constants_1 = require("./constants");
+const requestScheduler_1 = require("./requestScheduler");
 const BacnetUtilities_1 = __importDefault(require("./BacnetUtilities"));
 const cov_1 = require("./cov");
 const debug_logs_1 = require("./debug_logs");
@@ -44,8 +47,17 @@ function launchBacnetService() {
             node_ipc_1.default.config.retry = constants_1.IPC_RETRY_INTERVAL;
             node_ipc_1.default.config.silent = true; // Disable IPC logging
             node_ipc_1.default.serveNet("127.0.0.1", port, () => {
-                node_ipc_1.default.server.on(constants_1.MESSAGE_EVENT_NAME, (data, socket) => __awaiter(this, void 0, void 0, function* () { return listenBacnetEvents(node_ipc_1.default, data, socket); }));
+                node_ipc_1.default.server.on(constants_1.MESSAGE_EVENT_NAME, (data, socket) => listenBacnetEvents(node_ipc_1.default, data, socket));
+                node_ipc_1.default.server.on(constants_1.CANCEL_EVENT_NAME, (data, socket) => {
+                    if (data === null || data === void 0 ? void 0 : data.id)
+                        scheduler.cancel(clientKeyOf(socket), String(data.id), "cancelled");
+                });
                 node_ipc_1.default.server.on(constants_1.COV_EVENT_NAME, (data, socket) => __awaiter(this, void 0, void 0, function* () { return listenBacnetCovEvents(node_ipc_1.default, data, socket); }));
+                node_ipc_1.default.server.on("socket.disconnected", (socket) => {
+                    const cancelled = scheduler.cancelClient(clientKeyOf(socket));
+                    if (cancelled)
+                        (0, debug_logs_1.printDebugLog)(`[INFO] - client disconnected, ${cancelled} pending request(s) cancelled`);
+                });
                 console.log(`Bacnet service is listening on port ${port}...`);
                 resolve(true);
             });
@@ -54,19 +66,57 @@ function launchBacnetService() {
         }));
     });
 }
+/** Concurrence et files réglables par variables d'environnement (voir README / CHANGELOG). */
+const envInt = (name, fallback) => {
+    const value = Number.parseInt(process.env[name] || "", 10);
+    return Number.isInteger(value) && value > 0 ? value : fallback;
+};
+const scheduler = new requestScheduler_1.RequestScheduler((name, parameters) => runBacnetFunction(name, parameters), {
+    maxConcurrent: envInt("BACNET_SERVICE_MAX_CONCURRENT", 24),
+    maxBulk: envInt("BACNET_SERVICE_MAX_BULK", 4),
+    maxDiscovery: envInt("BACNET_SERVICE_MAX_DISCOVERY", 2),
+    queueTimeoutMs: envInt("BACNET_SERVICE_QUEUE_TIMEOUT_MS", 5 * 60 * 1000),
+    bulkQueueTimeoutMs: envInt("BACNET_SERVICE_BULK_QUEUE_TIMEOUT_MS", 60 * 60 * 1000),
+    heartbeatMs: envInt("BACNET_SERVICE_HEARTBEAT_MS", 10 * 1000),
+    maxRunMs: envInt("BACNET_SERVICE_MAX_RUN_MS", 2 * 60 * 60 * 1000),
+});
+function getRequestScheduler() {
+    return scheduler;
+}
+// identifiant stable par socket : sert à retrouver (et annuler) les requêtes d'un organ
+const socketKeys = new WeakMap();
+let socketCounter = 0;
+function clientKeyOf(socket) {
+    let key = socketKeys.get(socket);
+    if (!key) {
+        key = `socket-${++socketCounter}`;
+        socketKeys.set(socket, key);
+    }
+    return key;
+}
+function safeEmit(ipc, socket, event, payload) {
+    try {
+        if (!socket.destroyed)
+            ipc.server.emit(socket, event, payload);
+    }
+    catch (error) {
+        (0, debug_logs_1.printDebugLog)(`[WARN] - unable to send "${event}"`, error);
+    }
+}
 function listenBacnetEvents(ipc, data, socket) {
-    return __awaiter(this, void 0, void 0, function* () {
-        const socketId = data._clientId || `${socket.remoteAddress}:${socket.remotePort}`;
-        (0, debug_logs_1.printDebugLog)(`[RECEIVED] - Received "${data.name}" Bacnet request from ${socketId}`);
-        const { id } = data;
-        const result = yield handleBacnetRequest(data);
-        ipc.server.emit(socket, `${constants_1.RESPONSE_EVENT_NAME}_${id}`, result);
-        (0, debug_logs_1.printDebugLog)(`[SENT] - Sent response for "${data.name}" Bacnet request to ${socketId} with status ${result.status}`);
-        // if (result.data.isReset) {
-        // 	printDebugLog(`[INFO] - Bacnet client reseted`);
-        // 	// sendBroadcast(ipc, "bacnet_client_reseted", { message: "Bacnet client has been reset" });
-        // }
-    });
+    const socketId = data._clientId || `${socket.remoteAddress}:${socket.remotePort}`;
+    (0, debug_logs_1.printDebugLog)(`[RECEIVED] - Received "${data.name}" Bacnet request from ${socketId}`);
+    const { id } = data;
+    const isControl = data.name === constants_1.HELLO_REQUEST || data.name === constants_1.HEALTH_REQUEST || data.name === constants_1.CLIENT_RESET_EVENT;
+    scheduler.submit({ id, name: data.name, parameters: Array.isArray(data.parameters) ? data.parameters : [], timeoutMs: data.timeoutMs }, {
+        clientKey: clientKeyOf(socket),
+        requestId: id,
+        onProgress: (info) => safeEmit(ipc, socket, `${constants_1.PROGRESS_EVENT_NAME}_${id}`, info),
+        onDone: (result) => {
+            safeEmit(ipc, socket, `${constants_1.RESPONSE_EVENT_NAME}_${id}`, result);
+            (0, debug_logs_1.printDebugLog)(`[SENT] - Sent response for "${data.name}" Bacnet request to ${socketId} with status ${result.status}`);
+        },
+    }, isControl ? "control" : undefined);
 }
 function listenBacnetCovEvents(ipc, data, socket) {
     return __awaiter(this, void 0, void 0, function* () {
@@ -76,14 +126,45 @@ function listenBacnetCovEvents(ipc, data, socket) {
         cov_1.SpinalCov.getInstance().emit("message", { data, ipc, socket });
     });
 }
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const SERVICE_VERSION = (() => {
+    try {
+        return require("../../package.json").version;
+    }
+    catch (error) {
+        return "unknown";
+    }
+})();
+/** méthodes héritées d'EventEmitter / Object : jamais appelables par un organ */
+const NOT_CALLABLE = new Set(["constructor", "emit", "on", "once", "off", "addListener", "prependListener", "prependOnceListener", "removeListener", "removeAllListeners", "setMaxListeners", "listeners", "rawListeners"]);
+/** Méthodes publiques et `_getXxx` historiques uniquement (les autres `_xxx` sont des aides internes). */
+function isRemotelyCallable(name) {
+    if (NOT_CALLABLE.has(name))
+        return false;
+    return !name.startsWith("_") || name.startsWith("_get");
+}
+function runBacnetFunction(name, parameters) {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (name === constants_1.HELLO_REQUEST) {
+            return {
+                protocol: constants_1.IPC_PROTOCOL_VERSION,
+                version: SERVICE_VERSION,
+                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount"],
+            };
+        }
+        if (name === constants_1.HEALTH_REQUEST)
+            return Object.assign({ version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()) }, scheduler.stats());
+        const fn = BacnetUtilities_1.default[name];
+        if (typeof fn !== "function" || !isRemotelyCallable(name))
+            throw new Error(`Bacnet utility function ${name} not found.`);
+        return fn.apply(BacnetUtilities_1.default, parameters);
+    });
+}
+/** Conservé pour compatibilité : exécution directe d'une requête, sans file. */
 function handleBacnetRequest(data) {
     return __awaiter(this, void 0, void 0, function* () {
         try {
-            const { name, parameters } = data;
-            const functionExists = BacnetUtilities_1.default[name] && typeof BacnetUtilities_1.default[name] === "function";
-            if (!functionExists)
-                throw new Error(`Bacnet utility function ${name} not found.`);
-            const res = yield BacnetUtilities_1.default[name](...parameters);
+            const res = yield runBacnetFunction(data.name, data.parameters || []);
             return { status: constants_1.REQUEST_RESPONSE_STATES.success, data: res };
         }
         catch (error) {

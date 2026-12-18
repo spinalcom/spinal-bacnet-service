@@ -33,6 +33,7 @@ import { isValidValue, isValidValueArray } from "./functions";
 import { printDebugLog } from "./debug_logs";
 import { performance } from "node:perf_hooks";
 import { spawn } from "node:child_process";
+import { currentRequest, reportProgress, throwIfCancelled } from "./requestContext";
 
 type BacnetReadErrorCategory = "bacnetError" | "reject" | "abort" | "timeout" | "localError";
 
@@ -92,12 +93,37 @@ function pingHost(host: string): Promise<PingResult> {
 	});
 }
 
+/** L'automate ne répond plus en cours de lecture : la lecture entière s'arrête. */
+export class DeviceLostError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "DeviceLostError";
+	}
+}
+
+/** erreurs qui arrêtent toute la lecture (annulation, automate perdu), au contraire d'un objet illisible */
+function isFatalReadError(error: any): boolean {
+	return error?.name === "RequestCancelledError" || error?.name === "DeviceLostError";
+}
+
 class BacnetUtilitiesClass extends EventEmitter {
 	private static instance: BacnetUtilitiesClass;
 	private _client: bacnet = null;
 	private readonly _DISCOVERY_WAIT_MS = 15 * 1000;
 	private readonly _POINT_READ_CONCURRENCY = 8;
 	private readonly _TIMEOUTS_BEFORE_DEVICE_CHECK = 3;
+	/** borne de sécurité de la lecture élément par élément (aucun automate réel n'en approche) */
+	private readonly _MAX_OBJECT_LIST_ITEMS = Number.parseInt(process.env.BACNET_MAX_OBJECT_LIST_ITEMS || "", 10) || 20000;
+	/** au-delà de cette proportion d'éléments illisibles, la liste est considérée comme non fiable */
+	private readonly _MAX_FRAGMENT_FAILURE_RATIO = 0.2;
+	/**
+	 * Automate perdu en cours de lecture : après un paquet ou un objet illisible (chacun coûte déjà plusieurs
+	 * délais réseau), ou après quelques éléments d'Object_List illisibles de suite, on revérifie qu'il répond
+	 * (une lecture, immédiate s'il est en ligne) ; s'il ne répond plus, la lecture s'arrête au lieu d'enchaîner
+	 * les délais réseau jusqu'au plafond de la requête.
+	 */
+	private readonly _LOST_DEVICE_DETAIL_STEPS = 1;
+	private readonly _LOST_DEVICE_LIST_ITEMS = 3;
 
 	private _debug(scope: string, message: string, data?: any): void {
 		if (typeof data === "undefined") {
@@ -365,17 +391,18 @@ class BacnetUtilitiesClass extends EventEmitter {
 	}
 
 	private async _filterUnresponsiveDiscoveredDevices(client: bacnet, devicesMap: Map<string, IDevice>): Promise<void> {
-		for (const [key, device] of Array.from(devicesMap.entries())) {
+		await this._runWithConcurrency(Array.from(devicesMap.entries()), this._DISCOVERY_PROBE_CONCURRENCY, async ([key, device]) => {
+			throwIfCancelled();
 			const name = await this._ensureDiscoveredDeviceName(client, device);
 			if (!this._isValidDeviceName(name)) {
 				this._debug("_filterUnresponsiveDiscoveredDevices", "Dropping device with empty name", { address: device.address, deviceId: device.deviceId });
 				devicesMap.delete(key);
-				continue;
+				return;
 			}
 
 			device.name = name;
 			devicesMap.set(key, device);
-		}
+		});
 	}
 
 	private async _discoverDeviceByReadProperty(client: bacnet, target: { address: string; deviceId?: string | number }): Promise<IDevice | undefined> {
@@ -430,24 +457,48 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return device;
 	}
 
-	private async _fallbackUnicastDiscoveryWithReadProperty(client: bacnet, targets: Array<{ address: string; deviceId?: string | number }>, devicesMap: Map<string, IDevice>): Promise<void> {
-		this._debug("_fallbackUnicastDiscoveryWithReadProperty", "Starting unicast fallback for targets", targets.length);
-		for (const target of targets) {
-			if (!target.address) continue;
-			const foundByWhoIs = Array.from(devicesMap.values()).some((device) => device.address === target.address);
-			if (foundByWhoIs) continue;
+	/** nombre de cibles sondées en parallèle à la fin d'une découverte unicast */
+	private readonly _DISCOVERY_PROBE_CONCURRENCY = Number.parseInt(process.env.BACNET_DISCOVERY_PROBE_CONCURRENCY || "", 10) || 8;
 
+	/**
+	 * Sonde ReadProperty des cibles unicast qui n'ont pas répondu au Who-Is.
+	 * Auparavant séquentielle : ~6 s par adresse muette, soit plus de 7 min pour 70 adresses.
+	 * Maintenant par lots de _DISCOVERY_PROBE_CONCURRENCY, avec progression et arrêt sur annulation.
+	 */
+	private async _fallbackUnicastDiscoveryWithReadProperty(client: bacnet, targets: Array<{ address: string; deviceId?: string | number }>, devicesMap: Map<string, IDevice>): Promise<void> {
+		const answered = new Set(Array.from(devicesMap.values()).map((device) => device.address));
+		const pending = targets.filter((target) => target.address && !answered.has(target.address));
+		this._debug("_fallbackUnicastDiscoveryWithReadProperty", "Starting unicast fallback for targets", pending.length);
+
+		let done = 0;
+		reportProgress({ stage: "discoveryProbe", done, total: pending.length });
+
+		await this._runWithConcurrency(pending, this._DISCOVERY_PROBE_CONCURRENCY, async (target) => {
+			throwIfCancelled();
 			try {
 				const discovered = await this._discoverDeviceByReadProperty(client, target);
-				if (!discovered) continue;
-
-				const key = `${discovered.address || ""}_${discovered.deviceId || ""}_`;
-				devicesMap.set(key, discovered);
-				this._debug("_fallbackUnicastDiscoveryWithReadProperty", "Discovered by readProperty", { target: target.address, deviceId: discovered.deviceId });
+				if (discovered) {
+					const key = `${discovered.address || ""}_${discovered.deviceId || ""}_`;
+					devicesMap.set(key, discovered);
+					this._debug("_fallbackUnicastDiscoveryWithReadProperty", "Discovered by readProperty", { target: target.address, deviceId: discovered.deviceId });
+				}
 			} catch (error) {
 				this._debug("_fallbackUnicastDiscoveryWithReadProperty", `Fallback failed for ${target.address}`, error);
 			}
-		}
+			reportProgress({ stage: "discoveryProbe", done: ++done, total: pending.length });
+		});
+	}
+
+	/** Exécute worker sur chaque élément, au plus `concurrency` à la fois ; la première erreur interrompt les suivants. */
+	private async _runWithConcurrency<T>(items: T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+		let next = 0;
+		const run = async () => {
+			while (next < items.length) {
+				const item = items[next++];
+				await worker(item);
+			}
+		};
+		await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, run));
 	}
 
 	private _getRequiredDeviceAddress(device: IDevice): string {
@@ -599,14 +650,21 @@ class BacnetUtilitiesClass extends EventEmitter {
 				settled = true;
 				this._debug("discoverDevices", "Finalize discovery", { devicesFound: devicesMap.size });
 
-				// sonde ReadProperty pour CHAQUE cible unicast qui n'a pas répondu au Who-Is
-				// (auparavant uniquement quand aucun automate n'avait répondu)
-				if (unicastTargets.length > 0) {
-					await this._fallbackUnicastDiscoveryWithReadProperty(discoveryClient, unicastTargets, devicesMap);
-				}
+				try {
+					// sonde ReadProperty pour CHAQUE cible unicast qui n'a pas répondu au Who-Is
+					// (auparavant uniquement quand aucun automate n'avait répondu)
+					if (unicastTargets.length > 0) {
+						await this._fallbackUnicastDiscoveryWithReadProperty(discoveryClient, unicastTargets, devicesMap);
+					}
 
-				if (devicesMap.size > 0) {
-					await this._filterUnresponsiveDiscoveredDevices(discoveryClient, devicesMap);
+					if (devicesMap.size > 0) {
+						await this._filterUnresponsiveDiscoveredDevices(discoveryClient, devicesMap);
+					}
+				} catch (error: any) {
+					// annulation / échéance : auparavant une erreur ici laissait la promesse sans réponse
+					cleanup();
+					reject(error);
+					return;
 				}
 
 				cleanup();
@@ -632,6 +690,11 @@ class BacnetUtilitiesClass extends EventEmitter {
 			const quietMs = Number(process.env.BACNET_DISCOVERY_QUIET_MS ?? 2000);
 			const minWaitMs = Number(process.env.BACNET_DISCOVERY_MIN_WAIT_MS ?? 2000);
 			const watcher = setInterval(() => {
+				if (currentRequest()?.cancelled) {
+					clearInterval(watcher);
+					fail(new Error("discoverDevices: request cancelled"));
+					return;
+				}
 				const now = Date.now();
 				const elapsed = now - startedAt;
 				const quiet = quietMs > 0 && elapsed >= minWaitMs && now - lastIAmAt >= quietMs;
@@ -776,6 +839,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 	////////////////////////////////////////////////////////////////
 
 	public async _getDeviceObjectList(device: IDevice, SENSOR_TYPES: Array<number>, getListUsingFragment: boolean = false): Promise<IObjectId[]> {
+		reportProgress({ stage: "objectList" });
 		const deviceIsAvailable = await this.deviceIsAvailable(device);
 		if (!deviceIsAvailable) throw new Error("Device is not available");
 
@@ -786,46 +850,128 @@ class BacnetUtilitiesClass extends EventEmitter {
 		const deviceAcceptSegmentation = await this.deviceAcceptSegmentation(device);
 
 		try {
+			throwIfCancelled();
 			if (getListUsingFragment) throw new Error("reason:4"); // Force to use fragment method;
 			values = await this._readDeviceObjectList(device, objectId, deviceAddress, deviceAcceptSegmentation);
 		} catch (error: any) {
+			if (error?.name === "RequestCancelledError") throw error;
 			values = await this._recoverDeviceObjectListFromError(error, device, objectId, deviceAddress, deviceAcceptSegmentation);
 		}
 
 		// If values is still undefined or empty after trying both methods, throw an error
 		if (typeof values === "undefined" || !values?.length) throw new Error("No values found");
 
-		return values.filter((item: any) => SENSOR_TYPES.indexOf(item.value.type) !== -1);
+		const types = (SENSOR_TYPES || []).map(Number);
+		return values.filter((item: any) => item?.value && typeof item.value === "object" && types.indexOf(Number(item.value.type)) !== -1);
 	}
 
+	/**
+	 * Lecture de Object_List élément par élément (automates sans segmentation, listes trop longues).
+	 *
+	 * Avant : boucle `while (!finish)` arrêtée uniquement par une erreur de l'automate. Un automate qui
+	 * répond à un index hors limites par une liste vide ou en répétant le dernier élément faisait tourner
+	 * la lecture indéfiniment (et l'organ attendait 5 min une réponse qui ne venait jamais).
+	 *
+	 * Maintenant : l'index 0 donne la longueur N (norme BACnet), puis on lit exactement 1..N, chaque
+	 * élément avec une nouvelle tentative. Si la longueur est illisible, repli sur l'ancienne méthode
+	 * mais bornée : arrêt sur erreur, réponse vide, élément répété ou borne de sécurité atteinte.
+	 * La progression est remontée à l'organ et la lecture s'interrompt si la requête est annulée.
+	 */
 	public async getItemListByFragment(device: IDevice, objectId: IObjectId): Promise<IObjectId[]> {
-		const bacnetItemsFound: IObjectId[] = [];
-		let index = 1;
-		let finish = false;
-
 		const deviceAddress = this._getRequiredDeviceAddress(device);
+		const length = await this._readObjectListLength(device, deviceAddress, objectId);
 
-		while (!finish) {
-			try {
-				const clientOptions = { arrayIndex: index };
-				const value = await this.readProperty(deviceAddress, device.SADR, objectId, PropertyIds.PROP_OBJECT_LIST, clientOptions);
-				if (value) {
-					index++;
-					bacnetItemsFound.push(...(value.values as any[]));
-				} else {
-					finish = true;
-				}
-			} catch (err: any) {
-				if (bacnetItemsFound.length === 0) {
-					throw err;
-				}
+		if (length !== undefined) return this._readObjectListByIndex(device, deviceAddress, objectId, length);
+		return this._readObjectListUntilEnd(device, deviceAddress, objectId);
+	}
 
-				// Some devices end indexed reads with an error once the last element is reached.
-				finish = true;
+	private async _readObjectListLength(device: IDevice, deviceAddress: string, objectId: IObjectId): Promise<number | undefined> {
+		try {
+			throwIfCancelled();
+			const data = await this.readProperty(deviceAddress, device.SADR, objectId, PropertyIds.PROP_OBJECT_LIST, { arrayIndex: 0 });
+			const raw = data?.values?.[0]?.value;
+			const length = typeof raw === "object" && raw !== null ? Number(raw.value) : Number(raw);
+			if (Number.isInteger(length) && length >= 0 && length <= this._MAX_OBJECT_LIST_ITEMS) return length;
+			this._debug("getItemListByFragment", "Unexpected Object_List length, falling back to bounded iteration", { address: deviceAddress, raw });
+		} catch (error: any) {
+			if (error?.name === "RequestCancelledError") throw error;
+			this._debug("getItemListByFragment", "Object_List length unreadable, falling back to bounded iteration", { address: deviceAddress, error: error?.message });
+		}
+		return undefined;
+	}
+
+	private async _readObjectListItem(device: IDevice, deviceAddress: string, objectId: IObjectId, index: number): Promise<any[]> {
+		const data = await this.readProperty(deviceAddress, device.SADR, objectId, PropertyIds.PROP_OBJECT_LIST, { arrayIndex: index });
+		return Array.isArray(data?.values) ? data.values : [];
+	}
+
+	private async _readObjectListByIndex(device: IDevice, deviceAddress: string, objectId: IObjectId, length: number): Promise<IObjectId[]> {
+		const items: any[] = [];
+		let failed = 0;
+		let consecutiveFailures = 0;
+
+		for (let index = 1; index <= length; index++) {
+			throwIfCancelled();
+			let values: any[] | undefined;
+			for (let attempt = 0; attempt < 2 && values === undefined; attempt++) {
+				try {
+					values = await this._readObjectListItem(device, deviceAddress, objectId, index);
+				} catch (error: any) {
+					if (error?.name === "RequestCancelledError") throw error;
+					if (attempt === 1) failed++;
+				}
 			}
+			if (values) {
+				items.push(...values);
+				consecutiveFailures = 0;
+			} else consecutiveFailures = await this._checkDeviceAfterFailures(device, ++consecutiveFailures, this._LOST_DEVICE_LIST_ITEMS, "Object_List");
+			reportProgress({ stage: "objectList", done: index, total: length, failed: values === undefined });
 		}
 
-		return bacnetItemsFound;
+		if (length > 0 && failed / length > this._MAX_FRAGMENT_FAILURE_RATIO) {
+			throw new Error(`Object_List: ${failed}/${length} items unreadable`);
+		}
+		if (failed) this._debug("getItemListByFragment", "Some Object_List items were unreadable", { address: deviceAddress, failed, length });
+		return this._dedupeObjectList(items);
+	}
+
+	private async _readObjectListUntilEnd(device: IDevice, deviceAddress: string, objectId: IObjectId): Promise<IObjectId[]> {
+		const items: any[] = [];
+		let previousKey = "";
+
+		for (let index = 1; index <= this._MAX_OBJECT_LIST_ITEMS; index++) {
+			throwIfCancelled();
+			let values: any[];
+			try {
+				values = await this._readObjectListItem(device, deviceAddress, objectId, index);
+			} catch (error: any) {
+				if (error?.name === "RequestCancelledError") throw error;
+				if (items.length === 0) throw error;
+				break; // la plupart des automates répondent par une erreur après le dernier élément
+			}
+
+			if (values.length === 0) break; // réponse vide : fin de liste
+			const key = JSON.stringify(values.map((v: any) => v?.value));
+			if (key === previousKey) break; // automate qui répète le dernier élément
+			previousKey = key;
+
+			items.push(...values);
+			reportProgress({ stage: "objectList", done: index });
+		}
+
+		return this._dedupeObjectList(items);
+	}
+
+	private _dedupeObjectList(items: any[]): any[] {
+		const seen = new Set<string>();
+		return items.filter((item) => {
+			const value = item?.value;
+			if (!value || typeof value !== "object") return false;
+			const key = `${value.type}:${value.instance}`;
+			if (seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		});
 	}
 
 	////////////////////////////////////////////////////////////////
@@ -845,20 +991,43 @@ class BacnetUtilitiesClass extends EventEmitter {
 			objectLists = lodash.chunk(objects, 10) as IObjectId[][];
 		}
 
+		const total = objects.length;
+		let done = 0;
+		reportProgress({ stage: "objectDetail", done, total });
+
+		// échecs de suite : un paquet (ou un objet) illisible est sauté, mais un automate perdu arrête la lecture
+		let consecutiveFailures = 0;
+		const threshold = this._LOST_DEVICE_DETAIL_STEPS;
+
 		while (objectLists.length > 0) {
+			throwIfCancelled();
 			const object: any = objectLists.shift();
+			done += Array.isArray(object) ? object.length : 1;
+			let ok = false;
 			if (object) {
 				try {
 					// disponibilité déjà vérifiée ci-dessus : on n'ajoute plus un ReadProperty par paquet / par objet
 					const res = useRpm ? await this._getObjectDetailWithReadPropertyMultiple(device, object, true) : await this._getObjectDetailWithReadProperty(device, object, true);
 					objectListDetails.push(res);
-				} catch (err) {
-					if (useRpm && deviceIsAvailable) {
-						const itemsFound = await this._retryGetObjectDetailWithReadProperty(object, device);
-						if (itemsFound.length > 0) objectListDetails.push(itemsFound);
+					ok = true;
+				} catch (err: any) {
+					if (isFatalReadError(err)) throw err;
+					if (useRpm) {
+						try {
+							// avant : un paquet entièrement illisible faisait échouer toute la lecture
+							const itemsFound = await this._retryGetObjectDetailWithReadProperty(object, device);
+							if (itemsFound.length > 0) objectListDetails.push(itemsFound);
+							ok = true;
+						} catch (retryError: any) {
+							if (isFatalReadError(retryError)) throw retryError;
+						}
 					}
 				}
 			}
+			if (ok) consecutiveFailures = 0;
+			else consecutiveFailures = await this._checkDeviceAfterFailures(device, ++consecutiveFailures, threshold, "object detail");
+			// un pas en échec signale la progression sans repousser l'échéance de la requête
+			reportProgress({ stage: "objectDetail", done, total, failed: !ok });
 		}
 
 		if (useRpm) objectListDetails = lodash.flattenDeep(objectListDetails as any[]);
@@ -866,16 +1035,27 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return objectListDetails;
 	}
 
+	/** Rend le compteur d'échecs : remis à zéro si l'automate répond encore, sinon la lecture s'arrête. */
+	private async _checkDeviceAfterFailures(device: IDevice, failures: number, threshold: number, stage: string): Promise<number> {
+		if (failures < threshold) return failures;
+		throwIfCancelled();
+		if (await this.deviceIsAvailable(device)) return 0;
+		throw new DeviceLostError(`Device is not available (${stage} stopped after ${failures} consecutive failure(s))`);
+	}
+
 	private async _retryGetObjectDetailWithReadProperty(items: IObjectId[], device: IDevice): Promise<any> {
 		const itemsFound: any[] = [];
 		let totalFailedCount = 0;
 
 		for (const item of items) {
+			throwIfCancelled();
 			try {
 				const res = await this._getObjectDetailWithReadProperty(device, item, true);
 				if (res) itemsFound.push(res);
 			} catch (error) {
 				totalFailedCount++;
+				// paquet en échec puis premier objet aussi : l'automate a peut-être disparu, inutile de tenter les 9 autres
+				if (totalFailedCount === 1 && itemsFound.length === 0) await this._checkDeviceAfterFailures(device, 1, 1, "object detail");
 			}
 		}
 

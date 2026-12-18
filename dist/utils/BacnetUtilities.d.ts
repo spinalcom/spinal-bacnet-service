@@ -7,12 +7,28 @@ interface PingResult {
     reachable: boolean;
     responseTimeMs: number | null;
 }
+/** L'automate ne répond plus en cours de lecture : la lecture entière s'arrête. */
+export declare class DeviceLostError extends Error {
+    constructor(message: string);
+}
 declare class BacnetUtilitiesClass extends EventEmitter {
     private static instance;
     private _client;
     private readonly _DISCOVERY_WAIT_MS;
     private readonly _POINT_READ_CONCURRENCY;
     private readonly _TIMEOUTS_BEFORE_DEVICE_CHECK;
+    /** borne de sécurité de la lecture élément par élément (aucun automate réel n'en approche) */
+    private readonly _MAX_OBJECT_LIST_ITEMS;
+    /** au-delà de cette proportion d'éléments illisibles, la liste est considérée comme non fiable */
+    private readonly _MAX_FRAGMENT_FAILURE_RATIO;
+    /**
+     * Automate perdu en cours de lecture : après un paquet ou un objet illisible (chacun coûte déjà plusieurs
+     * délais réseau), ou après quelques éléments d'Object_List illisibles de suite, on revérifie qu'il répond
+     * (une lecture, immédiate s'il est en ligne) ; s'il ne répond plus, la lecture s'arrête au lieu d'enchaîner
+     * les délais réseau jusqu'au plafond de la requête.
+     */
+    private readonly _LOST_DEVICE_DETAIL_STEPS;
+    private readonly _LOST_DEVICE_LIST_ITEMS;
     private _debug;
     private _getApplicationTagName;
     private _summarizeBacnetValue;
@@ -37,7 +53,16 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     private _ensureDiscoveredDeviceName;
     private _filterUnresponsiveDiscoveredDevices;
     private _discoverDeviceByReadProperty;
+    /** nombre de cibles sondées en parallèle à la fin d'une découverte unicast */
+    private readonly _DISCOVERY_PROBE_CONCURRENCY;
+    /**
+     * Sonde ReadProperty des cibles unicast qui n'ont pas répondu au Who-Is.
+     * Auparavant séquentielle : ~6 s par adresse muette, soit plus de 7 min pour 70 adresses.
+     * Maintenant par lots de _DISCOVERY_PROBE_CONCURRENCY, avec progression et arrêt sur annulation.
+     */
     private _fallbackUnicastDiscoveryWithReadProperty;
+    /** Exécute worker sur chaque élément, au plus `concurrency` à la fois ; la première erreur interrompt les suivants. */
+    private _runWithConcurrency;
     private _getRequiredDeviceAddress;
     private _buildObjectDetailBaseInfo;
     private _readDeviceObjectList;
@@ -54,10 +79,29 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     readProperty(address: string, sadr: any, objectId: IObjectId, propertyId: number | string, clientOptions?: any): Promise<IReadProperty>;
     deviceIsAvailable(device: IDevice): Promise<boolean>;
     _getDeviceObjectList(device: IDevice, SENSOR_TYPES: Array<number>, getListUsingFragment?: boolean): Promise<IObjectId[]>;
+    /**
+     * Lecture de Object_List élément par élément (automates sans segmentation, listes trop longues).
+     *
+     * Avant : boucle `while (!finish)` arrêtée uniquement par une erreur de l'automate. Un automate qui
+     * répond à un index hors limites par une liste vide ou en répétant le dernier élément faisait tourner
+     * la lecture indéfiniment (et l'organ attendait 5 min une réponse qui ne venait jamais).
+     *
+     * Maintenant : l'index 0 donne la longueur N (norme BACnet), puis on lit exactement 1..N, chaque
+     * élément avec une nouvelle tentative. Si la longueur est illisible, repli sur l'ancienne méthode
+     * mais bornée : arrêt sur erreur, réponse vide, élément répété ou borne de sécurité atteinte.
+     * La progression est remontée à l'organ et la lecture s'interrompt si la requête est annulée.
+     */
     getItemListByFragment(device: IDevice, objectId: IObjectId): Promise<IObjectId[]>;
+    private _readObjectListLength;
+    private _readObjectListItem;
+    private _readObjectListByIndex;
+    private _readObjectListUntilEnd;
+    private _dedupeObjectList;
     _getObjectDetail(device: IDevice, objects: IObjectId[]): Promise<{
         [key: string]: string | boolean | number;
     }[]>;
+    /** Rend le compteur d'échecs : remis à zéro si l'automate répond encore, sinon la lecture s'arrête. */
+    private _checkDeviceAfterFailures;
     private _retryGetObjectDetailWithReadProperty;
     _getObjectDetailWithReadPropertyMultiple(device: IDevice, objects: IObjectId[], skipAvailabilityCheck?: boolean): Promise<any[]>;
     _getObjectDetailWithReadProperty(device: IDevice, objectId: IObjectId, skipAvailabilityCheck?: boolean): Promise<any>;
