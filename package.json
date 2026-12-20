@@ -32,7 +32,7 @@
 	},
 	"spinalDependencies": {},
 	"engines": {
-		"node": ">=24"
+		"node": ">=22.12"
 	},
 	"overrides": {
 		"nodemon": {
