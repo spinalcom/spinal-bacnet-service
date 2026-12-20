@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "kind": "organ",
+  "node": "22",
+  "install": {
+    "mode": "auto",
+    "libraries": "lock"
+  },
+  "build": {
+    "mode": "npm"
+  },
+  "run": [
+    {
+      "name": "main",
+      "script": "index.js",
+      "mode": "daemon",
+      "default": true
+    }
+  ],
+  "env": {
+    "template": ".env_copy",
+    "secrets": []
+  },
+  "needs": [
+    "spinalhub"
+  ]
+}
