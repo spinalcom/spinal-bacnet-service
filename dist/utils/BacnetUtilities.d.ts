@@ -46,6 +46,11 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     private _getDiscoverTargets;
     private _getUnicastTargets;
     private _runTargetedDiscovery;
+    /**
+     * Who-Is en broadcast. Sans IP définie, un Who-Is part aussi vers le broadcast de chaque interface : 255.255.255.255
+     * ne sort que par l'interface de la route par défaut. Une interface en échec (événement « error ») n'arrête pas les autres.
+     */
+    private _sendBroadcastWhoIs;
     private _registerForeignForDiscovery;
     private _readPropertyWithClient;
     private _extractFirstReadPropertyValue;

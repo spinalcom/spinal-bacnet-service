@@ -11,6 +11,8 @@ export interface IWriteRequest {
     address: string;
     SADR?: any;
     priority?: number;
+    /** true : relâche la priorité (écrit NULL) ; `value` est ignorée. Le graphe ne transporte pas null. */
+    release?: boolean;
     deviceId: number | string;
     objectId: {
         type: number | string;

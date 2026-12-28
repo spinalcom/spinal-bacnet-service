@@ -2,6 +2,16 @@
 
 ## Non publié
 
+### Relâche d'une commande
+- Une demande d'écriture avec `release: true` relâche la priorité (NULL). Le graphe supprime les valeurs `null` : l'organ ne pouvait pas transmettre une relâche.
+- Correction : `null` sur un point tout ou rien était converti en 0 et écrivait « Arrêt » au lieu de relâcher.
+
+### Découverte broadcast sur toutes les interfaces
+- Sans IP définie (ni interface, ni adresse de broadcast autre que 255.255.255.255, dans la demande ou dans `BACNET_INTERFACE`), le Who-Is part aussi vers l'adresse de broadcast de chaque interface IPv4 active. Avant, 255.255.255.255 ne sortait que par l'interface de la route par défaut : les automates d'une seconde carte réseau n'étaient pas trouvés.
+- Ignorés : la boucle locale et les liens sans broadcast (/31, /32, typiquement les VPN). Une interface en échec n'arrête pas les autres. Avec une interface ou une adresse de broadcast précise, rien ne change.
+- `lib/bacstack` : option `broadcast` de `whoIs`, pour envoyer une vraie trame broadcast vers l'adresse d'un sous-réseau.
+- Tests : `broadcast-targets.test.ts`.
+
 ### Plus de délai dépassé sur une requête encore en cours
 - Requête en file d'attente : le service envoie maintenant un signal de vie toutes les `BACNET_SERVICE_HEARTBEAT_MS` (10 s) avec sa position. Avant, rien n'était envoyé entre la mise en file et le démarrage : l'organ, sans nouvelles depuis 60 s, abandonnait une requête qui attendait simplement son tour (lectures lourdes en série sur un même automate ou un même routeur MS/TP).
 - Échéance glissante : chaque étape de progression (liste d'objets, détail des objets, découverte…) repousse l'échéance de `timeoutMs`. Seule une requête qui n'avance plus expire. Plafond : `BACNET_SERVICE_MAX_RUN_MS` (2 h par défaut). Avant, une longue récupération des points était coupée à l'échéance fixe (15 min) alors qu'elle avançait encore.

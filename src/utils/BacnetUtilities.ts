@@ -33,6 +33,7 @@ import { isValidValue, isValidValueArray } from "./functions";
 import { printDebugLog } from "./debug_logs";
 import { performance } from "node:perf_hooks";
 import { spawn } from "node:child_process";
+import { listBroadcastTargets, usesAllInterfaces } from "./broadcastTargets";
 import { currentRequest, reportProgress, throwIfCancelled } from "./requestContext";
 
 type BacnetReadErrorCategory = "bacnetError" | "reject" | "abort" | "timeout" | "localError";
@@ -317,6 +318,22 @@ class BacnetUtilitiesClass extends EventEmitter {
 				});
 			}
 		}
+	}
+
+	/**
+	 * Who-Is en broadcast. Sans IP définie, un Who-Is part aussi vers le broadcast de chaque interface : 255.255.255.255
+	 * ne sort que par l'interface de la route par défaut. Une interface en échec (événement « error ») n'arrête pas les autres.
+	 */
+	private _sendBroadcastWhoIs(client: bacnet, clientOptions: DiscoverClientOptions): void {
+		client.whoIs();
+		if (!usesAllInterfaces(clientOptions)) {
+			this._debug("discoverDevices", "Sending broadcast whoIs", { interface: clientOptions.interface, broadcastAddress: clientOptions.broadcastAddress });
+			return;
+		}
+
+		const targets = listBroadcastTargets();
+		this._debug("discoverDevices", "Sending broadcast whoIs on every interface", targets);
+		for (const target of targets) (client as any).whoIs({ address: target.broadcast, broadcast: true });
 	}
 
 	private _registerForeignForDiscovery(client: bacnet, bbmdAddress: string, next: (err?: Error) => void): void {
@@ -716,8 +733,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 					return;
 				}
 
-				discoveryClient.whoIs();
-				this._debug("discoverDevices", "Sending broadcast whoIs");
+				this._sendBroadcastWhoIs(discoveryClient, clientOptions);
 			} catch (error: any) {
 				fail(error);
 			}
@@ -1493,7 +1509,9 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return new Promise(async (resolve, reject) => {
 			const client = this.getClient();
 			const valueConverted = this._convertValueToBoolean(request.value) ? 1 : 0;
-			const value = dataType === APPLICATION_TAGS.BACNET_APPLICATION_TAG_ENUMERATED ? valueConverted : request.value;
+			// NULL relâche la priorité : à ne pas convertir en 0, qui commanderait l'arrêt d'un point tout ou rien
+			const release = request.release === true || request.value === null;
+			const value = release ? null : dataType === APPLICATION_TAGS.BACNET_APPLICATION_TAG_ENUMERATED ? valueConverted : request.value;
 			const sadr = !request.SADR || (typeof request.SADR === "object" && Object.keys(request.SADR).length === 0) ? null : request.SADR;
 
 			const priority = this._getBacnetPriority(request);

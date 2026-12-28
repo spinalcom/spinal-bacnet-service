@@ -74,3 +74,20 @@ test("COV : les changements sont transmis au client abonné, identifiant entier,
 	assert.ok(sub.processId > 0, "identifiant d'abonné entier non nul");
 	assert.ok(Number.isFinite(sub.expires), "durée de vie finie");
 });
+
+test("relâche d'une commande : NULL à la priorité demandée, y compris sur un point tout ou rien", async () => {
+	const targets = [
+		{ objectId: { type: 4, instance: 1 }, value: 0 },
+		{ objectId: { type: 1, instance: 1 }, value: 60 },
+		{ objectId: { type: 19, instance: 1 }, value: 3 },
+	];
+	for (const { objectId, value } of targets) {
+		const request = { address: "127.0.0.2", deviceId: 701, objectId, id: 1, priority: 8 };
+		const object: any = sims[0].objects.get(`${objectId.type}:${objectId.instance}`);
+		await BacnetUtilities.writeProperty({ ...request, value } as any);
+		assert.equal(object.priorityArray[7], value);
+		// la valeur est ignorée : le graphe ne transporte pas null
+		await BacnetUtilities.writeProperty({ ...request, value: 0, release: true } as any);
+		assert.equal(object.priorityArray[7], null, `objet ${objectId.type}:${objectId.instance} non relâché`);
+	}
+});

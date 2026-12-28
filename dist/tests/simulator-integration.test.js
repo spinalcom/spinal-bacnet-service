@@ -81,4 +81,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     strict_1.default.ok(sub.processId > 0, "identifiant d'abonné entier non nul");
     strict_1.default.ok(Number.isFinite(sub.expires), "durée de vie finie");
 }));
+(0, node_test_1.test)("relâche d'une commande : NULL à la priorité demandée, y compris sur un point tout ou rien", () => __awaiter(void 0, void 0, void 0, function* () {
+    const targets = [
+        { objectId: { type: 4, instance: 1 }, value: 0 },
+        { objectId: { type: 1, instance: 1 }, value: 60 },
+        { objectId: { type: 19, instance: 1 }, value: 3 },
+    ];
+    for (const { objectId, value } of targets) {
+        const request = { address: "127.0.0.2", deviceId: 701, objectId, id: 1, priority: 8 };
+        const object = sims[0].objects.get(`${objectId.type}:${objectId.instance}`);
+        yield BacnetUtilities_1.default.writeProperty(Object.assign(Object.assign({}, request), { value }));
+        strict_1.default.equal(object.priorityArray[7], value);
+        // la valeur est ignorée : le graphe ne transporte pas null
+        yield BacnetUtilities_1.default.writeProperty(Object.assign(Object.assign({}, request), { value: 0, release: true }));
+        strict_1.default.equal(object.priorityArray[7], null, `objet ${objectId.type}:${objectId.instance} non relâché`);
+    }
+}));
 //# sourceMappingURL=simulator-integration.test.js.map

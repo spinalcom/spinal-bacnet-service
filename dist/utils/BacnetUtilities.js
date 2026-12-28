@@ -79,6 +79,7 @@ const functions_1 = require("./functions");
 const debug_logs_1 = require("./debug_logs");
 const node_perf_hooks_1 = require("node:perf_hooks");
 const node_child_process_1 = require("node:child_process");
+const broadcastTargets_1 = require("./broadcastTargets");
 const requestContext_1 = require("./requestContext");
 function pingHost(host) {
     return new Promise((resolve, reject) => {
@@ -315,6 +316,21 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
                 });
             }
         }
+    }
+    /**
+     * Who-Is en broadcast. Sans IP définie, un Who-Is part aussi vers le broadcast de chaque interface : 255.255.255.255
+     * ne sort que par l'interface de la route par défaut. Une interface en échec (événement « error ») n'arrête pas les autres.
+     */
+    _sendBroadcastWhoIs(client, clientOptions) {
+        client.whoIs();
+        if (!(0, broadcastTargets_1.usesAllInterfaces)(clientOptions)) {
+            this._debug("discoverDevices", "Sending broadcast whoIs", { interface: clientOptions.interface, broadcastAddress: clientOptions.broadcastAddress });
+            return;
+        }
+        const targets = (0, broadcastTargets_1.listBroadcastTargets)();
+        this._debug("discoverDevices", "Sending broadcast whoIs on every interface", targets);
+        for (const target of targets)
+            client.whoIs({ address: target.broadcast, broadcast: true });
     }
     _registerForeignForDiscovery(client, bbmdAddress, next) {
         const bbmdPort = this._toValidPort(process.env.BACNET_BBMD_PORT) || 47808;
@@ -717,8 +733,7 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
                     fail(new Error("discoverDevices: ips is required in unicast mode"));
                     return;
                 }
-                discoveryClient.whoIs();
-                this._debug("discoverDevices", "Sending broadcast whoIs");
+                this._sendBroadcastWhoIs(discoveryClient, clientOptions);
             }
             catch (error) {
                 fail(error);
@@ -1482,7 +1497,9 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             return new Promise((resolve, reject) => __awaiter(this, void 0, void 0, function* () {
                 const client = this.getClient();
                 const valueConverted = this._convertValueToBoolean(request.value) ? 1 : 0;
-                const value = dataType === GlobalVariables_1.APPLICATION_TAGS.BACNET_APPLICATION_TAG_ENUMERATED ? valueConverted : request.value;
+                // NULL relâche la priorité : à ne pas convertir en 0, qui commanderait l'arrêt d'un point tout ou rien
+                const release = request.release === true || request.value === null;
+                const value = release ? null : dataType === GlobalVariables_1.APPLICATION_TAGS.BACNET_APPLICATION_TAG_ENUMERATED ? valueConverted : request.value;
                 const sadr = !request.SADR || (typeof request.SADR === "object" && Object.keys(request.SADR).length === 0) ? null : request.SADR;
                 const priority = this._getBacnetPriority(request);
                 this._debug("_writePropertyWithType", "Sending writeProperty", {
