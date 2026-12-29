@@ -2,6 +2,9 @@
 
 ## Non publié
 
+### Capacité `releasePriority`
+- La poignée de main annonce `releasePriority` : ce service écrit NULL (et non 0) quand une demande d'écriture porte `release: true`. L'organ ne relâche une priorité que si le service l'annonce.
+
 ### COV partagé entre plusieurs organs
 - Un seul service BACnet par machine peut servir plusieurs organs (configuration dans le README de l'organ, « Several organs on the same machine »).
 - Un organ qui se désabonne d'un point ne coupe plus l'abonnement des autres : l'annulation n'est envoyée à l'automate (et le renouvellement arrêté) qu'avec le dernier organ abonné.

@@ -163,7 +163,7 @@ function runBacnetFunction(name, parameters) {
             return {
                 protocol: constants_1.IPC_PROTOCOL_VERSION,
                 version: SERVICE_VERSION,
-                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount"],
+                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority"],
             };
         }
         if (name === constants_1.HEALTH_REQUEST)

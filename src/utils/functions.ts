@@ -174,7 +174,7 @@ async function runBacnetFunction(name: string, parameters: any[]): Promise<any> 
 		return {
 			protocol: IPC_PROTOCOL_VERSION,
 			version: SERVICE_VERSION,
-			capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount"],
+			capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority"],
 		};
 	}
 	if (name === HEALTH_REQUEST) return { version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()), ...scheduler.stats() };
