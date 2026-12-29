@@ -2,6 +2,17 @@
 
 ## Non publié
 
+### COV partagé entre plusieurs organs
+- Un seul service BACnet par machine peut servir plusieurs organs (configuration dans le README de l'organ, « Several organs on the same machine »).
+- Un organ qui se désabonne d'un point ne coupe plus l'abonnement des autres : l'annulation n'est envoyée à l'automate (et le renouvellement arrêté) qu'avec le dernier organ abonné.
+- Un organ qui se réabonne au même point n'est plus enregistré plusieurs fois (notifications en double).
+- Un organ déconnecté est retiré de tous ses points ; ceux qu'il était seul à suivre sont annulés auprès des automates.
+
+### Avertissement : port BACnet partagé avec un autre programme
+- Au démarrage puis toutes les 60 s, le service vérifie (Linux, via `/proc`) qu'aucun autre programme de la machine n'a ouvert son port BACnet (`BACNET_PORT`, 47808 par défaut). Sinon il écrit `[ATTENTION] Le port BACnet 47808 (UDP) est aussi ouvert par : pid … « commande »`, une fois par nouveau conflit, puis un message quand le port n'est plus partagé.
+- Pourquoi : beaucoup d'automates répondent toujours sur 47808. Avec deux programmes sur ce port, le système ne remet chaque réponse qu'à l'un d'eux ; l'autre voit ses lectures échouer en ERR_TIMEOUT sans autre indice (cas d'un connecteur de démonstration lancé par PM2 à côté de l'organ).
+- `BACNET_PORT_CHECK_MS` : intervalle de vérification en ms (0 = seulement au démarrage). Hors Linux, rien n'est vérifié.
+
 ### Relâche d'une commande
 - Une demande d'écriture avec `release: true` relâche la priorité (NULL). Le graphe supprime les valeurs `null` : l'organ ne pouvait pas transmettre une relâche.
 - Correction : `null` sur un point tout ou rien était converti en 0 et écrivait « Arrêt » au lieu de relâcher.

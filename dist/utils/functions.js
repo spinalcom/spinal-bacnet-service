@@ -24,6 +24,7 @@ const requestScheduler_1 = require("./requestScheduler");
 const BacnetUtilities_1 = __importDefault(require("./BacnetUtilities"));
 const cov_1 = require("./cov");
 const debug_logs_1 = require("./debug_logs");
+const portConflict_1 = require("./portConflict");
 const { exec } = require("child_process");
 function convertToNumber(value) {
     const numberValue = Number(value);
@@ -46,7 +47,9 @@ function launchBacnetService() {
             node_ipc_1.default.config.id = serviceName;
             node_ipc_1.default.config.retry = constants_1.IPC_RETRY_INTERVAL;
             node_ipc_1.default.config.silent = true; // Disable IPC logging
+            let listening = false;
             node_ipc_1.default.serveNet("127.0.0.1", port, () => {
+                listening = true;
                 node_ipc_1.default.server.on(constants_1.MESSAGE_EVENT_NAME, (data, socket) => listenBacnetEvents(node_ipc_1.default, data, socket));
                 node_ipc_1.default.server.on(constants_1.CANCEL_EVENT_NAME, (data, socket) => {
                     if (data === null || data === void 0 ? void 0 : data.id)
@@ -55,11 +58,22 @@ function launchBacnetService() {
                 node_ipc_1.default.server.on(constants_1.COV_EVENT_NAME, (data, socket) => __awaiter(this, void 0, void 0, function* () { return listenBacnetCovEvents(node_ipc_1.default, data, socket); }));
                 node_ipc_1.default.server.on("socket.disconnected", (socket) => {
                     const cancelled = scheduler.cancelClient(clientKeyOf(socket));
+                    // ses abonnements COV : les autres organs gardent les leurs
+                    void cov_1.SpinalCov.getInstance().removeSocket(socket);
                     if (cancelled)
                         (0, debug_logs_1.printDebugLog)(`[INFO] - client disconnected, ${cancelled} pending request(s) cancelled`);
                 });
                 console.log(`Bacnet service is listening on port ${port}...`);
+                // autre programme sur le port BACnet : les réponses des automates peuvent lui arriver
+                const bacnetPort = Number.parseInt(process.env.BACNET_PORT || "", 10);
+                (0, portConflict_1.startPortConflictWatch)(bacnetPort > 0 && bacnetPort < 65536 ? bacnetPort : 47808);
                 resolve(true);
+            });
+            // port pris entre la vérification et l'ouverture (autre organ plus rapide, lsof absent, autre utilisateur) :
+            // échec signalé, au lieu d'une promesse jamais terminée
+            node_ipc_1.default.server.on("error", (error) => {
+                if (!listening)
+                    reject(error);
             });
             node_ipc_1.default.server.start();
             // return true;

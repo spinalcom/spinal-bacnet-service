@@ -28,6 +28,13 @@ export declare class SpinalCov extends EventEmitter {
     private _subscribe;
     private _addSocketToMonitoredKey;
     private _unsubscribe;
+    /** plus aucun organ ne suit ce point : ni renouvellement, ni réabonnement après une réinitialisation du client */
+    private _forgetSubscription;
+    /**
+     * Organ déconnecté du service : retiré de tous ses points. Ceux qu'il était seul à suivre sont annulés
+     * auprès des automates (au mieux : l'abonnement expire de toute façon avec sa durée de vie).
+     */
+    removeSocket(socket: net.Socket): Promise<void>;
     private _removeSocketFromMonitoredKey;
     private _listenClientReset;
     private _resubscribeToCovItems;

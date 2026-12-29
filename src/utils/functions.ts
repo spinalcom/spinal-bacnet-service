@@ -21,6 +21,7 @@ import BacnetUtilities from "./BacnetUtilities";
 import { EventPayload, SpinalCov } from "./cov";
 import { IValidValue } from "../Interfaces/IValidValue";
 import { printDebugLog } from "./debug_logs";
+import { startPortConflictWatch } from "./portConflict";
 const { exec } = require("child_process");
 
 function convertToNumber(value: any): number {
@@ -49,7 +50,9 @@ export async function launchBacnetService(port = DEFAULT_PORT, serviceName: stri
 		ipc.config.retry = IPC_RETRY_INTERVAL;
 		ipc.config.silent = true; // Disable IPC logging
 
+		let listening = false;
 		ipc.serveNet("127.0.0.1", port, () => {
+			listening = true;
 			ipc.server.on(MESSAGE_EVENT_NAME, (data, socket) => listenBacnetEvents(ipc, data, socket));
 			ipc.server.on(CANCEL_EVENT_NAME, (data, socket) => {
 				if (data?.id) scheduler.cancel(clientKeyOf(socket), String(data.id), "cancelled");
@@ -57,12 +60,22 @@ export async function launchBacnetService(port = DEFAULT_PORT, serviceName: stri
 			ipc.server.on(COV_EVENT_NAME, async (data, socket) => listenBacnetCovEvents(ipc, data, socket));
 			ipc.server.on("socket.disconnected", (socket: net.Socket) => {
 				const cancelled = scheduler.cancelClient(clientKeyOf(socket));
+				// ses abonnements COV : les autres organs gardent les leurs
+				void SpinalCov.getInstance().removeSocket(socket);
 				if (cancelled) printDebugLog(`[INFO] - client disconnected, ${cancelled} pending request(s) cancelled`);
 			});
 			console.log(`Bacnet service is listening on port ${port}...`);
+			// autre programme sur le port BACnet : les réponses des automates peuvent lui arriver
+			const bacnetPort = Number.parseInt(process.env.BACNET_PORT || "", 10);
+			startPortConflictWatch(bacnetPort > 0 && bacnetPort < 65536 ? bacnetPort : 47808);
 			resolve(true);
 		});
 
+		// port pris entre la vérification et l'ouverture (autre organ plus rapide, lsof absent, autre utilisateur) :
+		// échec signalé, au lieu d'une promesse jamais terminée
+		ipc.server.on("error", (error: Error) => {
+			if (!listening) reject(error);
+		});
 		ipc.server.start();
 		// return true;
 	});

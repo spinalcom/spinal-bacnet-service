@@ -107,27 +107,61 @@ export class SpinalCov extends EventEmitter {
 			this.monitoredToSocketMap.set(key, []);
 		}
 
-		if (socket) this.monitoredToSocketMap.get(key)?.push(socket);
+		// un organ qui se réabonne (redémarrage de la supervision) n'est enregistré qu'une fois : sinon notifications en double
+		const sockets = this.monitoredToSocketMap.get(key)!;
+		if (socket && !sockets.includes(socket)) sockets.push(socket);
 	}
 
 	private async _unsubscribe(data: ICovSubscribeReq, socket?: net.Socket) {
-		const client = BacnetUtilities.getClient();
 		const key = `${data.ip}_${data.object.type}_${data.object.instance}`;
 		this._removeSocketFromMonitoredKey(key, socket);
 
-		return this._sendSubscribeRequestToBacnet(client, data.ip, data.object, true)
+		// d'autres organs suivent encore ce point : l'abonnement auprès de l'automate reste (et son renouvellement)
+		if (this.monitoredToSocketMap.has(key)) {
+			this._sendEvent({ key, eventName: COV_EVENTS_NAMES.unsubscribed, operation: "unsubscribe" }, socket);
+			return;
+		}
+		this._forgetSubscription(key);
+
+		return this._sendSubscribeRequestToBacnet(BacnetUtilities.getClient(), data.ip, data.object, true)
 			.then(() => {
-				if (!this.monitoredToSocketMap.has(key)) {
-					this.monitoredSubscriptions.delete(key);
-					const t = this.renewalTimers.get(key);
-					if (t) clearTimeout(t);
-					this.renewalTimers.delete(key);
-				}
 				this._sendEvent({ key, eventName: COV_EVENTS_NAMES.unsubscribed, operation: "unsubscribe" }, socket);
 			})
 			.catch((error) => {
 				this._sendEvent({ key, eventName: COV_EVENTS_NAMES.error, operation: "unsubscribe", error: { message: (error as Error).message } }, socket);
 			});
+	}
+
+	/** plus aucun organ ne suit ce point : ni renouvellement, ni réabonnement après une réinitialisation du client */
+	private _forgetSubscription(key: string) {
+		this.monitoredSubscriptions.delete(key);
+		const t = this.renewalTimers.get(key);
+		if (t) clearTimeout(t);
+		this.renewalTimers.delete(key);
+	}
+
+	/**
+	 * Organ déconnecté du service : retiré de tous ses points. Ceux qu'il était seul à suivre sont annulés
+	 * auprès des automates (au mieux : l'abonnement expire de toute façon avec sa durée de vie).
+	 */
+	public async removeSocket(socket: net.Socket): Promise<void> {
+		this.sockets.delete(socket);
+		const orphans: string[] = [];
+		for (const [key, sockets] of Array.from(this.monitoredToSocketMap.entries())) {
+			if (!sockets.includes(socket)) continue;
+			this._removeSocketFromMonitoredKey(key, socket);
+			if (!this.monitoredToSocketMap.has(key)) orphans.push(key);
+		}
+		for (const key of orphans) {
+			const subscription = this.monitoredSubscriptions.get(key);
+			this._forgetSubscription(key);
+			if (!subscription) continue;
+			try {
+				await this._sendSubscribeRequestToBacnet(BacnetUtilities.getClient(), subscription.ip, subscription.object, true);
+			} catch (error) {
+				printDebugLog(`[COV] - unable to cancel ${key} after client disconnection`, (error as Error).message);
+			}
+		}
 	}
 
 	private _removeSocketFromMonitoredKey(key: string, socket?: net.Socket) {
