@@ -124,6 +124,8 @@ class BacnetUtilitiesClass extends EventEmitter {
 	 * les délais réseau jusqu'au plafond de la requête.
 	 */
 	private readonly _LOST_DEVICE_DETAIL_STEPS = 1;
+	/** relecture des noms manquants : abandon après ce nombre de délais dépassés d'affilée */
+	private readonly _MAX_NAME_TIMEOUTS = 3;
 	private readonly _LOST_DEVICE_LIST_ITEMS = 3;
 
 	private _debug(scope: string, message: string, data?: any): void {
@@ -1183,7 +1185,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 
 		if (useRpm) objectListDetails = lodash.flattenDeep(objectListDetails as any[]);
 
-		return objectListDetails;
+		return this._completeMissingNames(device, objects, objectListDetails);
 	}
 
 	////////////////////////////////////////////////////////////////
@@ -1389,6 +1391,54 @@ class BacnetUtilitiesClass extends EventEmitter {
 		if (failedCount === propertiesLength) throw new Error("failed to get object details");
 
 		return itemInfo;
+	}
+
+	private _hasName(detail: any): boolean {
+		const name = detail?.object_name;
+		return (typeof name === "string" || typeof name === "number") && String(name).trim() !== "";
+	}
+
+	/**
+	 * Relit les objets absents de la réponse ou revenus sans nom : une lecture perdue faisait disparaître la variable.
+	 * Un objet dont l'automate ne donne toujours pas le nom est rendu tel quel. Ne fait jamais échouer la lecture
+	 * (hors annulation) ; s'arrête si l'automate ne répond plus.
+	 */
+	private async _completeMissingNames(device: IDevice, objects: IObjectId[], details: any[]): Promise<any[]> {
+		const keyOf = (type: any, instance: any) => `${type}:${instance}`;
+		const found = new Map<string, any>(details.map((detail) => [keyOf(detail.typeId, detail.instance), detail]));
+		const missing = objects.filter(({ type, instance }) => !this._hasName(found.get(keyOf(type, instance))));
+		if (missing.length === 0) return details;
+
+		const address = this._getRequiredDeviceAddress(device);
+		let timeouts = 0;
+		let recovered = 0;
+		for (let i = 0; i < missing.length && timeouts < this._MAX_NAME_TIMEOUTS; i++) {
+			throwIfCancelled();
+			const { type, instance } = missing[i];
+			const objectId = { type, instance };
+			let ok = false;
+			try {
+				// le nom d'abord : inutile de demander les autres propriétés d'un objet muet
+				const read = await this._getPropertyValue(address, device.SADR, objectId, PropertyIds.PROP_OBJECT_NAME);
+				timeouts = 0;
+				if (this._hasName(read)) {
+					let detail = found.get(keyOf(type, instance));
+					if (!detail) {
+						detail = await this._getObjectDetailWithReadProperty(device, objectId, true);
+						details.push(detail);
+					}
+					detail.object_name = read.object_name;
+					recovered++;
+					ok = true;
+				}
+			} catch (error: any) {
+				if (isFatalReadError(error)) throw error;
+				if (/ERR_TIMEOUT/i.test(error?.message || "")) timeouts++;
+			}
+			reportProgress({ stage: "objectDetail", done: objects.length, total: objects.length, failed: !ok });
+		}
+		console.log(`[_getObjectDetail] [${device.address} #${device.deviceId}] ${missing.length} object(s) without name read again: ${recovered} recovered`);
+		return details;
 	}
 
 	private _capabilityCache = new Map<string, { value: boolean; at: number }>();

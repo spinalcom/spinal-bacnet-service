@@ -7,3 +7,4 @@ export * from "./GlobalVariables";
 export * from "./portConflict";
 export * from "./requestContext";
 export * from "./requestScheduler";
+export * from "./serviceAuth";

@@ -28,6 +28,8 @@ declare class BacnetUtilitiesClass extends EventEmitter {
      * les délais réseau jusqu'au plafond de la requête.
      */
     private readonly _LOST_DEVICE_DETAIL_STEPS;
+    /** relecture des noms manquants : abandon après ce nombre de délais dépassés d'affilée */
+    private readonly _MAX_NAME_TIMEOUTS;
     private readonly _LOST_DEVICE_LIST_ITEMS;
     private _debug;
     private _getApplicationTagName;
@@ -156,6 +158,13 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     private _retryGetObjectDetailWithReadProperty;
     _getObjectDetailWithReadPropertyMultiple(device: IDevice, objects: IObjectId[], skipAvailabilityCheck?: boolean): Promise<any[]>;
     _getObjectDetailWithReadProperty(device: IDevice, objectId: IObjectId, skipAvailabilityCheck?: boolean): Promise<any>;
+    private _hasName;
+    /**
+     * Relit les objets absents de la réponse ou revenus sans nom : une lecture perdue faisait disparaître la variable.
+     * Un objet dont l'automate ne donne toujours pas le nom est rendu tel quel. Ne fait jamais échouer la lecture
+     * (hors annulation) ; s'arrête si l'automate ne répond plus.
+     */
+    private _completeMissingNames;
     private _capabilityCache;
     private readonly _CAPABILITY_TTL_MS;
     private _capabilityKey;

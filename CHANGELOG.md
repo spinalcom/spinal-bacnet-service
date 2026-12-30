@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.0
+
+### Accès au service : clé partagée (capacité `auth`)
+- Avant, tout programme de la machine pouvait se connecter au service et écrire sur les automates. L'organ et le service prouvent maintenant qu'ils ont la même clé, sans l'envoyer (défi / réponse HMAC-SHA256, dans les deux sens : l'organ vérifie aussi le service).
+- Clé créée au premier démarrage dans `~/.spinalcom/bacnet-service.key`, lisible par le seul compte qui l'a créée. Comptes différents : fichier commun `BACNET_SERVICE_KEY_FILE`, ou `BACNET_SERVICE_KEY` en dernier recours.
+- `BACNET_SERVICE_AUTH` : `warn` (par défaut ; les programmes sans la clé sont acceptés et signalés dans le log), `required` (refusés), `off`. Passer à `required` une fois le service et tous les organs à jour, avec le même réglage partout.
+- Santé : `auth.mode` et `auth.unauthenticated` (programmes connectés sans la clé).
+- Un message mal formé n'arrête plus le service.
+- Hors de portée : un programme lancé avec le même compte (il peut lire la clé), et les automates eux-mêmes, que BACnet/IP n'authentifie pas (réseau dédié ou pare-feu).
+
+### Réponses tardives
+- Une réponse arrivée après son délai pouvait être prise pour celle d'une demande plus récente ayant repris son numéro (256 numéros seulement) : variable enregistrée avec le nom de l'automate, valeur ou description fausse. Le client BACnet vérifie maintenant l'objet, la propriété et l'index de chaque réponse de lecture (ReadProperty, ReadPropertyMultiple) ; une réponse étrangère est ignorée et la bonne reste attendue.
+
+### Noms perdus
+- `_getObjectDetail` relit les objets absents de la réponse ou revenus sans nom, au lieu de les laisser se perdre. Abandon après 3 délais dépassés d'affilée.
+
 ## 1.4.0
 
 ### Liste d'objets lue par lots

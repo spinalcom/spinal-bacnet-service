@@ -60,7 +60,8 @@ test("RPM utilisé d'après Protocol_Services_Supported, sans lecture de disponi
 	const details = await BacnetUtilities._getObjectDetail({ address: "127.0.0.2", deviceId: 701, SADR: "" } as any, objects);
 	assert.equal(details.length, objects.length);
 	assert.equal(counts.rpm, 1);
-	assert.ok(counts.rp <= 2, `trop de ReadProperty : ${counts.rp}`);
+	// disponibilité + services supportés, et une relecture du nom pour le seul objet sans nom du simulateur
+	assert.ok(counts.rp <= 3, `trop de ReadProperty : ${counts.rp}`);
 });
 
 test("COV : les changements sont transmis au client abonné, identifiant entier, durée de vie finie", async () => {

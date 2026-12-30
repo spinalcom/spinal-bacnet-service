@@ -588,6 +588,8 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
          * les délais réseau jusqu'au plafond de la requête.
          */
         this._LOST_DEVICE_DETAIL_STEPS = 1;
+        /** relecture des noms manquants : abandon après ce nombre de délais dépassés d'affilée */
+        this._MAX_NAME_TIMEOUTS = 3;
         this._LOST_DEVICE_LIST_ITEMS = 3;
         /** nombre de cibles sondées en parallèle à la fin d'une découverte unicast */
         this._DISCOVERY_PROBE_CONCURRENCY = Number.parseInt(process.env.BACNET_DISCOVERY_PROBE_CONCURRENCY || "", 10) || 8;
@@ -1205,7 +1207,7 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             }
             if (useRpm)
                 objectListDetails = lodash.flattenDeep(objectListDetails);
-            return objectListDetails;
+            return this._completeMissingNames(device, objects, objectListDetails);
         });
     }
     ////////////////////////////////////////////////////////////////
@@ -1430,6 +1432,57 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             if (failedCount === propertiesLength)
                 throw new Error("failed to get object details");
             return itemInfo;
+        });
+    }
+    _hasName(detail) {
+        const name = detail === null || detail === void 0 ? void 0 : detail.object_name;
+        return (typeof name === "string" || typeof name === "number") && String(name).trim() !== "";
+    }
+    /**
+     * Relit les objets absents de la réponse ou revenus sans nom : une lecture perdue faisait disparaître la variable.
+     * Un objet dont l'automate ne donne toujours pas le nom est rendu tel quel. Ne fait jamais échouer la lecture
+     * (hors annulation) ; s'arrête si l'automate ne répond plus.
+     */
+    _completeMissingNames(device, objects, details) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const keyOf = (type, instance) => `${type}:${instance}`;
+            const found = new Map(details.map((detail) => [keyOf(detail.typeId, detail.instance), detail]));
+            const missing = objects.filter(({ type, instance }) => !this._hasName(found.get(keyOf(type, instance))));
+            if (missing.length === 0)
+                return details;
+            const address = this._getRequiredDeviceAddress(device);
+            let timeouts = 0;
+            let recovered = 0;
+            for (let i = 0; i < missing.length && timeouts < this._MAX_NAME_TIMEOUTS; i++) {
+                (0, requestContext_1.throwIfCancelled)();
+                const { type, instance } = missing[i];
+                const objectId = { type, instance };
+                let ok = false;
+                try {
+                    // le nom d'abord : inutile de demander les autres propriétés d'un objet muet
+                    const read = yield this._getPropertyValue(address, device.SADR, objectId, GlobalVariables_1.PropertyIds.PROP_OBJECT_NAME);
+                    timeouts = 0;
+                    if (this._hasName(read)) {
+                        let detail = found.get(keyOf(type, instance));
+                        if (!detail) {
+                            detail = yield this._getObjectDetailWithReadProperty(device, objectId, true);
+                            details.push(detail);
+                        }
+                        detail.object_name = read.object_name;
+                        recovered++;
+                        ok = true;
+                    }
+                }
+                catch (error) {
+                    if (isFatalReadError(error))
+                        throw error;
+                    if (/ERR_TIMEOUT/i.test((error === null || error === void 0 ? void 0 : error.message) || ""))
+                        timeouts++;
+                }
+                (0, requestContext_1.reportProgress)({ stage: "objectDetail", done: objects.length, total: objects.length, failed: !ok });
+            }
+            console.log(`[_getObjectDetail] [${device.address} #${device.deviceId}] ${missing.length} object(s) without name read again: ${recovered} recovered`);
+            return details;
         });
     }
     _capabilityKey(kind, device) {

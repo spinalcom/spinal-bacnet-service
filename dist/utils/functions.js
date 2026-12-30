@@ -26,6 +26,7 @@ const BacnetUtilities_1 = __importDefault(require("./BacnetUtilities"));
 const cov_1 = require("./cov");
 const debug_logs_1 = require("./debug_logs");
 const portConflict_1 = require("./portConflict");
+const serviceAuth_1 = require("./serviceAuth");
 const { exec } = require("child_process");
 function convertToNumber(value) {
     const numberValue = Number(value);
@@ -36,10 +37,19 @@ function convertToNumber(value) {
 }
 /** ce processus héberge le service (le port est ouvert) */
 let hosting = false;
+/** contrôle d'accès du service hébergé par ce processus */
+let authenticator = null;
 function launchBacnetService() {
     return __awaiter(this, arguments, void 0, function* (port = constants_1.DEFAULT_PORT, serviceName = constants_1.SERVICE_NAME) {
         return new Promise((resolve, reject) => __awaiter(this, void 0, void 0, function* () {
-            port = convertToNumber(port);
+            let auth;
+            try {
+                port = convertToNumber(port);
+                auth = new serviceAuth_1.ServiceAuthenticator((0, serviceAuth_1.authModeOf)(), port);
+            }
+            catch (error) {
+                return reject(error);
+            }
             const isAlreadyRunning = yield serverIsRunning(port);
             if (isAlreadyRunning) {
                 const err = new Error(`A Bacnet service is already running on port ${port}. use a different port, or connect your client to the existing service.`);
@@ -54,13 +64,27 @@ function launchBacnetService() {
             node_ipc_1.default.serveNet("127.0.0.1", port, () => {
                 listening = true;
                 hosting = true;
-                node_ipc_1.default.server.on(constants_1.MESSAGE_EVENT_NAME, (data, socket) => listenBacnetEvents(node_ipc_1.default, data, socket));
+                authenticator = auth;
+                checkServiceKey(auth);
+                node_ipc_1.default.server.on(serviceAuth_1.AUTH_HELLO_EVENT, (data, socket) => auth.hello(socket, data, (event, payload) => safeEmit(node_ipc_1.default, socket, event, payload)));
+                node_ipc_1.default.server.on(serviceAuth_1.AUTH_PROOF_EVENT, (data, socket) => auth.proof(socket, data, (event, payload) => safeEmit(node_ipc_1.default, socket, event, payload)));
+                node_ipc_1.default.server.on(constants_1.MESSAGE_EVENT_NAME, (data, socket) => {
+                    if (!data || typeof data !== "object")
+                        return; // message abîmé : il ne doit pas arrêter le service
+                    if (auth.allows(socket, data._clientId))
+                        return listenBacnetEvents(node_ipc_1.default, data, socket);
+                    safeEmit(node_ipc_1.default, socket, `${constants_1.RESPONSE_EVENT_NAME}_${data.id}`, { status: constants_1.REQUEST_RESPONSE_STATES.error, code: "ERR_UNAUTHENTICATED", error: "accès refusé par le service BACnet : clé absente ou différente (BACNET_SERVICE_AUTH=required)" });
+                });
                 node_ipc_1.default.server.on(constants_1.CANCEL_EVENT_NAME, (data, socket) => {
-                    if (data === null || data === void 0 ? void 0 : data.id)
+                    if ((data === null || data === void 0 ? void 0 : data.id) && auth.allows(socket))
                         scheduler.cancel(clientKeyOf(socket), String(data.id), "cancelled");
                 });
-                node_ipc_1.default.server.on(constants_1.COV_EVENT_NAME, (data, socket) => __awaiter(this, void 0, void 0, function* () { return listenBacnetCovEvents(node_ipc_1.default, data, socket); }));
+                node_ipc_1.default.server.on(constants_1.COV_EVENT_NAME, (data, socket) => __awaiter(this, void 0, void 0, function* () {
+                    if (data && typeof data === "object" && auth.allows(socket, data._clientId))
+                        yield listenBacnetCovEvents(node_ipc_1.default, data, socket);
+                }));
                 node_ipc_1.default.server.on("socket.disconnected", (socket) => {
+                    auth.forget(socket);
                     const cancelled = scheduler.cancelClient(clientKeyOf(socket));
                     // ses abonnements COV : les autres organs gardent les leurs
                     void cov_1.SpinalCov.getInstance().removeSocket(socket);
@@ -83,6 +107,18 @@ function launchBacnetService() {
             // return true;
         }));
     });
+}
+/** clé créée au premier démarrage ; un problème de clé est signalé tout de suite, pas à la première connexion */
+function checkServiceKey(auth) {
+    if (auth.mode === "off")
+        return console.warn("[service auth] contrôle d'accès désactivé (BACNET_SERVICE_AUTH=off) : tout programme de la machine peut commander les automates.");
+    try {
+        (0, serviceAuth_1.loadServiceKey)();
+        console.log(`[service auth] contrôle d'accès au service BACnet : mode ${auth.mode}`);
+    }
+    catch (error) {
+        console.error(`[service auth] ${error.message}${auth.mode === "required" ? " : toutes les connexions seront refusées" : ""}`);
+    }
 }
 /**
  * Arrêt propre du service hébergé par ce processus : abonnements COV annulés, puis port libéré.
@@ -192,11 +228,11 @@ function runBacnetFunction(name, parameters) {
             return {
                 protocol: constants_1.IPC_PROTOCOL_VERSION,
                 version: SERVICE_VERSION,
-                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority", "pointStatus", "pointValues"],
+                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority", "pointStatus", "pointValues", "auth"],
             };
         }
         if (name === constants_1.HEALTH_REQUEST)
-            return Object.assign({ version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()), reducedPackets: BacnetUtilities_1.default.reducedPacketDevices() }, scheduler.stats());
+            return Object.assign(Object.assign({ version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()), reducedPackets: BacnetUtilities_1.default.reducedPacketDevices() }, (authenticator && { auth: authenticator.status() })), scheduler.stats());
         const fn = BacnetUtilities_1.default[name];
         if (typeof fn !== "function" || !isRemotelyCallable(name))
             throw new Error(`Bacnet utility function ${name} not found.`);

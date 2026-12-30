@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
+process.env.BACNET_SERVICE_KEY = "cle-de-test-du-service-bacnet-0123456789"; // ne pas créer de clé dans le compte qui lance les tests
 import { launchBacnetService } from "../utils/functions";
 
 test("port IPC déjà pris et invisible pour la vérification préalable : échec du lancement, sans blocage", async () => {

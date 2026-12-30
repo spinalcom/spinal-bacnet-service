@@ -23,4 +23,5 @@ __exportStar(require("./GlobalVariables"), exports);
 __exportStar(require("./portConflict"), exports);
 __exportStar(require("./requestContext"), exports);
 __exportStar(require("./requestScheduler"), exports);
+__exportStar(require("./serviceAuth"), exports);
 //# sourceMappingURL=index.js.map

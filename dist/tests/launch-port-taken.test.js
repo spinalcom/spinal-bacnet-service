@@ -19,6 +19,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const node_test_1 = require("node:test");
 const strict_1 = __importDefault(require("node:assert/strict"));
 const node_net_1 = __importDefault(require("node:net"));
+process.env.BACNET_SERVICE_KEY = "cle-de-test-du-service-bacnet-0123456789"; // ne pas créer de clé dans le compte qui lance les tests
 const functions_1 = require("../utils/functions");
 (0, node_test_1.test)("port IPC déjà pris et invisible pour la vérification préalable : échec du lancement, sans blocage", () => __awaiter(void 0, void 0, void 0, function* () {
     const port = 46950 + Math.floor(Math.random() * 40);

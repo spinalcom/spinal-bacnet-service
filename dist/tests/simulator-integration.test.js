@@ -68,7 +68,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const details = yield BacnetUtilities_1.default._getObjectDetail({ address: "127.0.0.2", deviceId: 701, SADR: "" }, objects);
     strict_1.default.equal(details.length, objects.length);
     strict_1.default.equal(counts.rpm, 1);
-    strict_1.default.ok(counts.rp <= 2, `trop de ReadProperty : ${counts.rp}`);
+    // disponibilité + services supportés, et une relecture du nom pour le seul objet sans nom du simulateur
+    strict_1.default.ok(counts.rp <= 3, `trop de ReadProperty : ${counts.rp}`);
 }));
 (0, node_test_1.test)("COV : les changements sont transmis au client abonné, identifiant entier, durée de vie finie", () => __awaiter(void 0, void 0, void 0, function* () {
     const received = [];
