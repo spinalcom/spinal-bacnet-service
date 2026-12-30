@@ -1957,11 +1957,12 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
         // return typeof temp_value === "object" ? "" : temp_value;
     }
     _formatCurrentValue(value, type) {
+        // avant le type : une erreur sur un point tout ou rien serait prise pour l'état 1 (alarme active, par exemple)
+        if (!Array.isArray(value) && this._isBacnetErrorValue(value))
+            return "";
         if ([GlobalVariables_1.ObjectTypes.OBJECT_BINARY_INPUT, GlobalVariables_1.ObjectTypes.OBJECT_BINARY_OUTPUT, GlobalVariables_1.ObjectTypes.OBJECT_BINARY_VALUE, GlobalVariables_1.ObjectTypes.OBJECT_BINARY_LIGHTING_OUTPUT].indexOf(type) !== -1) {
             return value ? true : false;
         }
-        if (typeof value === "object" && "errorClass" in value && "errorCode" in value)
-            return "";
         return value;
     }
     _getPropertyNameByCode(type) {

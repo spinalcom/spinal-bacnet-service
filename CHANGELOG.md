@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.1
+
+### Confirmations d'écriture en retard
+- La confirmation d'une écriture ne dit pas quel objet elle concerne : arrivée après son délai, elle pouvait valider une écriture plus récente ayant repris son numéro, et la commande était annoncée réussie à tort. Le numéro d'une demande restée sans réponse n'est plus repris pour le même automate pendant 60 s (`retiredInvokeIdTime`). Si les 256 numéros sont mis de côté, le plus ancien est repris.
+
+### Points tout ou rien en erreur
+- Quand l'automate répond par une erreur sur un point tout ou rien, la valeur est vide, comme pour les autres types. Avant, elle valait « 1 » : alarme active à tort, par exemple.
+
 ## 1.5.0
 
 ### Accès au service : clé partagée (capacité `auth`)

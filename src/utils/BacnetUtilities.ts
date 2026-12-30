@@ -1940,11 +1940,12 @@ class BacnetUtilitiesClass extends EventEmitter {
 	}
 
 	public _formatCurrentValue(value: any, type: number | string): boolean | string | number {
+		// avant le type : une erreur sur un point tout ou rien serait prise pour l'état 1 (alarme active, par exemple)
+		if (!Array.isArray(value) && this._isBacnetErrorValue(value)) return "";
+
 		if ([ObjectTypes.OBJECT_BINARY_INPUT, ObjectTypes.OBJECT_BINARY_OUTPUT, ObjectTypes.OBJECT_BINARY_VALUE, ObjectTypes.OBJECT_BINARY_LIGHTING_OUTPUT].indexOf(type) !== -1) {
 			return value ? true : false;
 		}
-
-		if (typeof value === "object" && "errorClass" in value && "errorCode" in value) return "";
 
 		return value;
 	}
