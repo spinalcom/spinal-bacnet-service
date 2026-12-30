@@ -130,4 +130,14 @@ function fakeCov() {
         /* ignore */
     }
 });
+(0, node_test_1.test)("arrêt avec un automate muet : l'attente est bornée", () => __awaiter(void 0, void 0, void 0, function* () {
+    const { cov } = fakeCov();
+    yield cov._subscribeToList([point(1), point(2)], { socketId: "A" });
+    cov._sendSubscribeRequestToBacnet = () => new Promise(() => undefined); // jamais de réponse
+    const t0 = Date.now();
+    const result = yield cov.cancelAll(150);
+    strict_1.default.ok(Date.now() - t0 < 1000);
+    strict_1.default.deepEqual(result, { total: 2, cancelled: 0 });
+    strict_1.default.equal(cov.monitoredSubscriptions.size, 0);
+}));
 //# sourceMappingURL=cov-shared.test.js.map

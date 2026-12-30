@@ -25,7 +25,7 @@
 import * as lodash from "lodash";
 import bacnet from "bacstack";
 import { ObjectTypes, PropertyIds, PropertyNames, ObjectTypesCode, UNITS_TYPES, APPLICATION_TAGS } from "./GlobalVariables";
-import { IDevice, IDiscoverDevicesOptions, IObjectId, IReadPropertyMultiple, IRequestArray, IReadProperty, ICovData, IWriteRequest } from "../Interfaces";
+import { IDevice, IDiscoverDevicesOptions, IObjectId, IReadPropertyMultiple, IRequestArray, IReadProperty, ICovData, IWriteRequest, IPointStatus } from "../Interfaces";
 import { SEGMENTATIONS } from "./GlobalVariables";
 import { EventEmitter } from "node:events";
 import { CLIENT_RESET_EVENT } from "./constants";
@@ -1051,6 +1051,122 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return objectListDetails;
 	}
 
+	////////////////////////////////////////////////////////////////
+	////                  GET POINT STATUS                        //
+	////////////////////////////////////////////////////////////////
+
+	/**
+	 * État réel des objets : Status_Flags (alarme, défaut, forcé localement, hors service) et Reliability.
+	 * `texts` : lit aussi les libellés des états (State_Text, Active_Text, Inactive_Text).
+	 * Une propriété absente de l'objet n'est pas une erreur : elle est simplement omise.
+	 */
+	public async getPointStatus(device: IDevice, objects: IObjectId[], options: { texts?: boolean } = {}): Promise<IPointStatus[]> {
+		const address = this._getRequiredDeviceAddress(device);
+		const useRpm = await this.deviceSupportsRpm(device);
+		const results: IPointStatus[] = [];
+		const chunks: IObjectId[][] = lodash.chunk(objects, useRpm ? 10 : 1);
+		let consecutiveFailures = 0;
+		let done = 0;
+
+		for (const chunk of chunks) {
+			throwIfCancelled();
+			let read: IPointStatus[] | undefined;
+			if (useRpm) {
+				try {
+					read = await this._readPointStatusRpm(address, device.SADR, chunk, !!options.texts);
+				} catch (error: any) {
+					if (isFatalReadError(error)) throw error;
+				}
+			}
+			// RPM absent ou refusé pour ce paquet (réponse trop longue…) : propriété par propriété
+			if (!read) {
+				read = [];
+				for (const object of chunk) {
+					throwIfCancelled();
+					const status = await this._readPointStatusRp(address, device.SADR, object, !!options.texts);
+					read.push(status);
+					if (!status.error) consecutiveFailures = 0;
+					else consecutiveFailures = await this._checkDeviceAfterFailures(device, ++consecutiveFailures, 2, "point status");
+				}
+			} else consecutiveFailures = 0;
+			results.push(...read);
+			done += chunk.length;
+			reportProgress({ stage: "pointStatus", done, total: objects.length });
+		}
+		return results;
+	}
+
+	private _statusProperties(type: string | number, texts: boolean): number[] {
+		const ids = [PropertyIds.PROP_STATUS_FLAGS, PropertyIds.PROP_RELIABILITY];
+		if (!texts) return ids;
+		if ([3, 4, 5].includes(Number(type))) ids.push(PropertyIds.PROP_ACTIVE_TEXT, PropertyIds.PROP_INACTIVE_TEXT);
+		if ([13, 14, 19].includes(Number(type))) ids.push(PropertyIds.PROP_STATE_TEXT);
+		return ids;
+	}
+
+	private async _readPointStatusRpm(address: string, sadr: any, objects: IObjectId[], texts: boolean): Promise<IPointStatus[]> {
+		const request: any[] = objects.map(({ type, instance }) => ({ objectId: { type, instance }, properties: this._statusProperties(type, texts).map((id) => ({ id })) }));
+		const data: any = await this.readPropertyMultiple(address, sadr, request);
+		const byKey = new Map<string, any>((data?.values || []).map((el: any) => [`${el.objectId.type}:${el.objectId.instance}`, el]));
+		return objects.map((object) => {
+			const status: IPointStatus = { type: Number(object.type), instance: Number(object.instance) };
+			const found = byKey.get(`${object.type}:${object.instance}`);
+			let readable = 0;
+			for (const property of found?.values || []) if (this._setStatusProperty(status, property.id, property.value)) readable++;
+			if (!readable) status.error = "aucune propriété d'état lisible";
+			return status;
+		});
+	}
+
+	private async _readPointStatusRp(address: string, sadr: any, object: IObjectId, texts: boolean): Promise<IPointStatus> {
+		const status: IPointStatus = { type: Number(object.type), instance: Number(object.instance) };
+		let readable = 0;
+		let firstError = "";
+		for (const id of this._statusProperties(object.type, texts)) {
+			try {
+				const data: any = await this.readProperty(address, sadr, { type: object.type, instance: object.instance }, id);
+				if (this._setStatusProperty(status, id, data?.values)) readable++;
+			} catch (error: any) {
+				if (isFatalReadError(error)) throw error;
+				firstError = firstError || error?.message || String(error);
+				if (/ERR_TIMEOUT/i.test(firstError)) break; // objet ou automate muet : inutile d'attendre chaque propriété
+			}
+		}
+		if (!readable) status.error = firstError || "aucune propriété d'état lisible";
+		return status;
+	}
+
+	/** range une propriété lue dans `status` ; false si elle est absente ou en erreur */
+	private _setStatusProperty(status: IPointStatus, id: number, raw: any): boolean {
+		const values: any[] = Array.isArray(raw) ? raw : [];
+		const ERROR_TAG = 105; // erreur d'une propriété dans une réponse ReadPropertyMultiple
+		if (values.length === 0 || values.some((v) => v?.type === ERROR_TAG || v?.value?.errorClass !== undefined || v?.value?.type === "BacnetError")) return false;
+		const value = values[0]?.value;
+		switch (Number(id)) {
+			case PropertyIds.PROP_STATUS_FLAGS: {
+				const byte = Array.isArray(value?.value) ? value.value[0] : undefined;
+				if (typeof byte !== "number") return false;
+				status.flags = { inAlarm: !!(byte & 1), fault: !!(byte & 2), overridden: !!(byte & 4), outOfService: !!(byte & 8) };
+				return true;
+			}
+			case PropertyIds.PROP_RELIABILITY:
+				if (typeof value !== "number") return false;
+				status.reliability = value;
+				return true;
+			case PropertyIds.PROP_ACTIVE_TEXT:
+				status.activeText = String(value ?? "");
+				return true;
+			case PropertyIds.PROP_INACTIVE_TEXT:
+				status.inactiveText = String(value ?? "");
+				return true;
+			case PropertyIds.PROP_STATE_TEXT:
+				status.stateText = values.map((v) => String(v?.value ?? ""));
+				return true;
+			default:
+				return false;
+		}
+	}
+
 	/** Rend le compteur d'échecs : remis à zéro si l'automate répond encore, sinon la lecture s'arrête. */
 	private async _checkDeviceAfterFailures(device: IDevice, failures: number, threshold: number, stage: string): Promise<number> {
 		if (failures < threshold) return failures;
@@ -1475,7 +1591,9 @@ class BacnetUtilitiesClass extends EventEmitter {
 				if (releasePriority) await this._releasePriority(request, type);
 			} catch (error) {
 				this._debug("writeProperty", "Type attempt failed", error);
-				lastError = error;
+				// un « type refusé » (Class:2 Code:9) des essais suivants ne doit pas masquer le vrai refus (lecture seule…)
+				const isTypeError = (e: unknown) => /Class:2\b.*Code:9\b/.test(String((e as Error)?.message || e));
+				if (lastError === null || isTypeError(lastError)) lastError = error;
 			}
 		}
 

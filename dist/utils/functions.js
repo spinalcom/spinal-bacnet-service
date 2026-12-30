@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.launchBacnetService = launchBacnetService;
+exports.stopBacnetService = stopBacnetService;
 exports.getRequestScheduler = getRequestScheduler;
 exports.handleBacnetRequest = handleBacnetRequest;
 exports.isValidValue = isValidValue;
@@ -33,6 +34,8 @@ function convertToNumber(value) {
     }
     return numberValue;
 }
+/** ce processus héberge le service (le port est ouvert) */
+let hosting = false;
 function launchBacnetService() {
     return __awaiter(this, arguments, void 0, function* (port = constants_1.DEFAULT_PORT, serviceName = constants_1.SERVICE_NAME) {
         return new Promise((resolve, reject) => __awaiter(this, void 0, void 0, function* () {
@@ -50,6 +53,7 @@ function launchBacnetService() {
             let listening = false;
             node_ipc_1.default.serveNet("127.0.0.1", port, () => {
                 listening = true;
+                hosting = true;
                 node_ipc_1.default.server.on(constants_1.MESSAGE_EVENT_NAME, (data, socket) => listenBacnetEvents(node_ipc_1.default, data, socket));
                 node_ipc_1.default.server.on(constants_1.CANCEL_EVENT_NAME, (data, socket) => {
                     if (data === null || data === void 0 ? void 0 : data.id)
@@ -78,6 +82,31 @@ function launchBacnetService() {
             node_ipc_1.default.server.start();
             // return true;
         }));
+    });
+}
+/**
+ * Arrêt propre du service hébergé par ce processus : abonnements COV annulés, puis port libéré.
+ * Sans effet si ce processus n'héberge pas le service. Ne lève jamais d'erreur.
+ */
+function stopBacnetService() {
+    return __awaiter(this, arguments, void 0, function* (timeoutMs = 1000) {
+        let result = { total: 0, cancelled: 0 };
+        if (!hosting)
+            return result;
+        hosting = false;
+        try {
+            result = yield cov_1.SpinalCov.getInstance().cancelAll(timeoutMs);
+        }
+        catch (error) {
+            (0, debug_logs_1.printDebugLog)("[WARN] - COV subscriptions not cancelled at shutdown", error.message);
+        }
+        try {
+            node_ipc_1.default.server.stop();
+        }
+        catch (error) {
+            (0, debug_logs_1.printDebugLog)("[WARN] - IPC server not closed", error.message);
+        }
+        return result;
     });
 }
 /** Concurrence et files réglables par variables d'environnement (voir README / CHANGELOG). */
@@ -163,7 +192,7 @@ function runBacnetFunction(name, parameters) {
             return {
                 protocol: constants_1.IPC_PROTOCOL_VERSION,
                 version: SERVICE_VERSION,
-                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority"],
+                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority", "pointStatus"],
             };
         }
         if (name === constants_1.HEALTH_REQUEST)

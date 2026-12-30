@@ -126,3 +126,14 @@ after(() => {
 		/* ignore */
 	}
 });
+
+test("arrêt avec un automate muet : l'attente est bornée", async () => {
+	const { cov } = fakeCov();
+	await cov._subscribeToList([point(1), point(2)], { socketId: "A" });
+	cov._sendSubscribeRequestToBacnet = () => new Promise(() => undefined); // jamais de réponse
+	const t0 = Date.now();
+	const result = await cov.cancelAll(150);
+	assert.ok(Date.now() - t0 < 1000);
+	assert.deepEqual(result, { total: 2, cancelled: 0 });
+	assert.equal(cov.monitoredSubscriptions.size, 0);
+});

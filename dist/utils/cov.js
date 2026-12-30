@@ -160,6 +160,47 @@ class SpinalCov extends stream_1.EventEmitter {
             }
         });
     }
+    /**
+     * Arrêt du service : annule tous les abonnements auprès des automates (sinon ils continuent de notifier
+     * un programme arrêté jusqu'à leur expiration). Rend la main au bout de `timeoutMs` au plus : pm2 tue le
+     * processus peu après son signal, et un automate muet ne doit pas retarder les autres.
+     */
+    cancelAll() {
+        return __awaiter(this, arguments, void 0, function* (timeoutMs = 1000, concurrency = 32) {
+            const pending = Array.from(this.monitoredSubscriptions.entries());
+            const total = pending.length;
+            if (total === 0)
+                return { total, cancelled: 0 };
+            for (const [key] of pending)
+                this._forgetSubscription(key);
+            this.monitoredToSocketMap.clear();
+            let cancelled = 0;
+            let expired = false;
+            const worker = () => __awaiter(this, void 0, void 0, function* () {
+                while (pending.length > 0 && !expired) {
+                    const [key, subscription] = pending.shift();
+                    try {
+                        yield this._sendSubscribeRequestToBacnet(BacnetUtilities_1.default.getClient(), subscription.ip, subscription.object, true);
+                        cancelled++;
+                    }
+                    catch (error) {
+                        (0, debug_logs_1.printDebugLog)(`[COV] - unable to cancel ${key} at shutdown`, error.message);
+                    }
+                }
+            });
+            let timer;
+            const deadline = new Promise((resolve) => {
+                timer = setTimeout(() => {
+                    expired = true;
+                    resolve();
+                }, timeoutMs);
+            });
+            yield Promise.race([Promise.all(Array.from({ length: Math.min(concurrency, total) }, worker)), deadline]);
+            if (timer)
+                clearTimeout(timer);
+            return { total, cancelled };
+        });
+    }
     _removeSocketFromMonitoredKey(key, socket) {
         const sockets = this.monitoredToSocketMap.get(key);
         if (!sockets || sockets.length === 0)

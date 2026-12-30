@@ -35,6 +35,15 @@ export declare class SpinalCov extends EventEmitter {
      * auprès des automates (au mieux : l'abonnement expire de toute façon avec sa durée de vie).
      */
     removeSocket(socket: net.Socket): Promise<void>;
+    /**
+     * Arrêt du service : annule tous les abonnements auprès des automates (sinon ils continuent de notifier
+     * un programme arrêté jusqu'à leur expiration). Rend la main au bout de `timeoutMs` au plus : pm2 tue le
+     * processus peu après son signal, et un automate muet ne doit pas retarder les autres.
+     */
+    cancelAll(timeoutMs?: number, concurrency?: number): Promise<{
+        total: number;
+        cancelled: number;
+    }>;
     private _removeSocketFromMonitoredKey;
     private _listenClientReset;
     private _resubscribeToCovItems;

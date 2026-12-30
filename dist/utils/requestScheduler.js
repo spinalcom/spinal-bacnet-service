@@ -36,7 +36,7 @@ const METHOD_LANES = {
     _getObjectDetail: "bulk",
 };
 /** lectures sans effet de bord : une requête identique en cours peut être partagée */
-const COALESCABLE = new Set(["_getDeviceObjectList", "getItemListByFragment", "_getObjectDetail", "_getPropertyValue", "getDeviceId", "pingDevice"]);
+const COALESCABLE = new Set(["_getDeviceObjectList", "getItemListByFragment", "_getObjectDetail", "_getPropertyValue", "getDeviceId", "pingDevice", "getPointStatus"]);
 function laneOf(name) {
     return METHOD_LANES[name] || "read";
 }

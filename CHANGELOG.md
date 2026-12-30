@@ -2,6 +2,19 @@
 
 ## Non publié
 
+### Dépendances et tests automatiques
+- `brace-expansion` mis à jour : plus de vulnérabilité connue hors développement.
+- GitHub Actions : compilation et tests à chaque push et pull request.
+
+### État réel des points et libellés (capacité `pointStatus`)
+- `getPointStatus(device, objects, { texts })` : lit Status_Flags (en alarme, en défaut, forcé localement, hors service) et Reliability, et sur demande les libellés des états (State_Text, Active_Text, Inactive_Text). En ReadPropertyMultiple si l'automate le permet, sinon propriété par propriété. Une propriété absente ou un objet inconnu ne fait pas échouer les autres.
+
+### Arrêt propre
+- `stopBacnetService(timeoutMs)` annule les abonnements COV auprès des automates puis libère le port. Appelé par `index.js` sur SIGINT / SIGTERM (pm2, Ctrl+C), et par l'organ qui héberge le service. Avant, les automates continuaient de notifier un programme arrêté jusqu'à l'expiration des abonnements (5 min).
+
+### Écriture refusée : vraie raison remontée
+- Quand plusieurs types de valeur sont essayés, le refus de l'automate (lecture seule, hors plage…) n'est plus masqué par le « type invalide » du dernier essai.
+
 ### Capacité `releasePriority`
 - La poignée de main annonce `releasePriority` : ce service écrit NULL (et non 0) quand une demande d'écriture porte `release: true`. L'organ ne relâche une priorité que si le service l'annonce.
 

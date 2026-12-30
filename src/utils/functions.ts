@@ -34,6 +34,9 @@ function convertToNumber(value: any): number {
 
 type NodeIpc = typeof ipc;
 
+/** ce processus héberge le service (le port est ouvert) */
+let hosting = false;
+
 export async function launchBacnetService(port = DEFAULT_PORT, serviceName: string = SERVICE_NAME): Promise<boolean> {
 	return new Promise(async (resolve, reject) => {
 		port = convertToNumber(port);
@@ -53,6 +56,7 @@ export async function launchBacnetService(port = DEFAULT_PORT, serviceName: stri
 		let listening = false;
 		ipc.serveNet("127.0.0.1", port, () => {
 			listening = true;
+			hosting = true;
 			ipc.server.on(MESSAGE_EVENT_NAME, (data, socket) => listenBacnetEvents(ipc, data, socket));
 			ipc.server.on(CANCEL_EVENT_NAME, (data, socket) => {
 				if (data?.id) scheduler.cancel(clientKeyOf(socket), String(data.id), "cancelled");
@@ -79,6 +83,27 @@ export async function launchBacnetService(port = DEFAULT_PORT, serviceName: stri
 		ipc.server.start();
 		// return true;
 	});
+}
+
+/**
+ * Arrêt propre du service hébergé par ce processus : abonnements COV annulés, puis port libéré.
+ * Sans effet si ce processus n'héberge pas le service. Ne lève jamais d'erreur.
+ */
+export async function stopBacnetService(timeoutMs: number = 1000): Promise<{ total: number; cancelled: number }> {
+	let result = { total: 0, cancelled: 0 };
+	if (!hosting) return result;
+	hosting = false;
+	try {
+		result = await SpinalCov.getInstance().cancelAll(timeoutMs);
+	} catch (error) {
+		printDebugLog("[WARN] - COV subscriptions not cancelled at shutdown", (error as Error).message);
+	}
+	try {
+		ipc.server.stop();
+	} catch (error) {
+		printDebugLog("[WARN] - IPC server not closed", (error as Error).message);
+	}
+	return result;
 }
 
 /** Concurrence et files réglables par variables d'environnement (voir README / CHANGELOG). */
@@ -174,7 +199,7 @@ async function runBacnetFunction(name: string, parameters: any[]): Promise<any> 
 		return {
 			protocol: IPC_PROTOCOL_VERSION,
 			version: SERVICE_VERSION,
-			capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority"],
+			capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority", "pointStatus"],
 		};
 	}
 	if (name === HEALTH_REQUEST) return { version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()), ...scheduler.stats() };

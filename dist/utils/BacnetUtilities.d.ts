@@ -1,5 +1,5 @@
 import bacnet from "bacstack";
-import { IDevice, IDiscoverDevicesOptions, IObjectId, IReadPropertyMultiple, IRequestArray, IReadProperty, IWriteRequest } from "../Interfaces";
+import { IDevice, IDiscoverDevicesOptions, IObjectId, IReadPropertyMultiple, IRequestArray, IReadProperty, IWriteRequest, IPointStatus } from "../Interfaces";
 import { EventEmitter } from "node:events";
 import { CLIENT_RESET_EVENT } from "./constants";
 type BacnetReadErrorCategory = "bacnetError" | "reject" | "abort" | "timeout" | "localError";
@@ -105,6 +105,19 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     _getObjectDetail(device: IDevice, objects: IObjectId[]): Promise<{
         [key: string]: string | boolean | number;
     }[]>;
+    /**
+     * État réel des objets : Status_Flags (alarme, défaut, forcé localement, hors service) et Reliability.
+     * `texts` : lit aussi les libellés des états (State_Text, Active_Text, Inactive_Text).
+     * Une propriété absente de l'objet n'est pas une erreur : elle est simplement omise.
+     */
+    getPointStatus(device: IDevice, objects: IObjectId[], options?: {
+        texts?: boolean;
+    }): Promise<IPointStatus[]>;
+    private _statusProperties;
+    private _readPointStatusRpm;
+    private _readPointStatusRp;
+    /** range une propriété lue dans `status` ; false si elle est absente ou en erreur */
+    private _setStatusProperty;
     /** Rend le compteur d'échecs : remis à zéro si l'automate répond encore, sinon la lecture s'arrête. */
     private _checkDeviceAfterFailures;
     private _retryGetObjectDetailWithReadProperty;

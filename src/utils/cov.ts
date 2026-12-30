@@ -164,6 +164,43 @@ export class SpinalCov extends EventEmitter {
 		}
 	}
 
+	/**
+	 * Arrêt du service : annule tous les abonnements auprès des automates (sinon ils continuent de notifier
+	 * un programme arrêté jusqu'à leur expiration). Rend la main au bout de `timeoutMs` au plus : pm2 tue le
+	 * processus peu après son signal, et un automate muet ne doit pas retarder les autres.
+	 */
+	public async cancelAll(timeoutMs: number = 1000, concurrency: number = 32): Promise<{ total: number; cancelled: number }> {
+		const pending = Array.from(this.monitoredSubscriptions.entries());
+		const total = pending.length;
+		if (total === 0) return { total, cancelled: 0 };
+		for (const [key] of pending) this._forgetSubscription(key);
+		this.monitoredToSocketMap.clear();
+
+		let cancelled = 0;
+		let expired = false;
+		const worker = async () => {
+			while (pending.length > 0 && !expired) {
+				const [key, subscription] = pending.shift()!;
+				try {
+					await this._sendSubscribeRequestToBacnet(BacnetUtilities.getClient(), subscription.ip, subscription.object, true);
+					cancelled++;
+				} catch (error) {
+					printDebugLog(`[COV] - unable to cancel ${key} at shutdown`, (error as Error).message);
+				}
+			}
+		};
+		let timer: NodeJS.Timeout | undefined;
+		const deadline = new Promise<void>((resolve) => {
+			timer = setTimeout(() => {
+				expired = true;
+				resolve();
+			}, timeoutMs);
+		});
+		await Promise.race([Promise.all(Array.from({ length: Math.min(concurrency, total) }, worker)), deadline]);
+		if (timer) clearTimeout(timer);
+		return { total, cancelled };
+	}
+
 	private _removeSocketFromMonitoredKey(key: string, socket?: net.Socket) {
 		const sockets = this.monitoredToSocketMap.get(key);
 		if (!sockets || sockets.length === 0) return;

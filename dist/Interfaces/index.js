@@ -21,4 +21,5 @@ __exportStar(require("./IDiscoverDevicesOptions"), exports);
 __exportStar(require("./IObjectId"), exports);
 __exportStar(require("./IReadPropertyMultiple"), exports);
 __exportStar(require("./IRequestArray"), exports);
+__exportStar(require("./IPointStatus"), exports);
 //# sourceMappingURL=index.js.map

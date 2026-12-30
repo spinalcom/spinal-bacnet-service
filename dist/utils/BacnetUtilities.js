@@ -1063,6 +1063,142 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
             return objectListDetails;
         });
     }
+    ////////////////////////////////////////////////////////////////
+    ////                  GET POINT STATUS                        //
+    ////////////////////////////////////////////////////////////////
+    /**
+     * État réel des objets : Status_Flags (alarme, défaut, forcé localement, hors service) et Reliability.
+     * `texts` : lit aussi les libellés des états (State_Text, Active_Text, Inactive_Text).
+     * Une propriété absente de l'objet n'est pas une erreur : elle est simplement omise.
+     */
+    getPointStatus(device_1, objects_1) {
+        return __awaiter(this, arguments, void 0, function* (device, objects, options = {}) {
+            const address = this._getRequiredDeviceAddress(device);
+            const useRpm = yield this.deviceSupportsRpm(device);
+            const results = [];
+            const chunks = lodash.chunk(objects, useRpm ? 10 : 1);
+            let consecutiveFailures = 0;
+            let done = 0;
+            for (const chunk of chunks) {
+                (0, requestContext_1.throwIfCancelled)();
+                let read;
+                if (useRpm) {
+                    try {
+                        read = yield this._readPointStatusRpm(address, device.SADR, chunk, !!options.texts);
+                    }
+                    catch (error) {
+                        if (isFatalReadError(error))
+                            throw error;
+                    }
+                }
+                // RPM absent ou refusé pour ce paquet (réponse trop longue…) : propriété par propriété
+                if (!read) {
+                    read = [];
+                    for (const object of chunk) {
+                        (0, requestContext_1.throwIfCancelled)();
+                        const status = yield this._readPointStatusRp(address, device.SADR, object, !!options.texts);
+                        read.push(status);
+                        if (!status.error)
+                            consecutiveFailures = 0;
+                        else
+                            consecutiveFailures = yield this._checkDeviceAfterFailures(device, ++consecutiveFailures, 2, "point status");
+                    }
+                }
+                else
+                    consecutiveFailures = 0;
+                results.push(...read);
+                done += chunk.length;
+                (0, requestContext_1.reportProgress)({ stage: "pointStatus", done, total: objects.length });
+            }
+            return results;
+        });
+    }
+    _statusProperties(type, texts) {
+        const ids = [GlobalVariables_1.PropertyIds.PROP_STATUS_FLAGS, GlobalVariables_1.PropertyIds.PROP_RELIABILITY];
+        if (!texts)
+            return ids;
+        if ([3, 4, 5].includes(Number(type)))
+            ids.push(GlobalVariables_1.PropertyIds.PROP_ACTIVE_TEXT, GlobalVariables_1.PropertyIds.PROP_INACTIVE_TEXT);
+        if ([13, 14, 19].includes(Number(type)))
+            ids.push(GlobalVariables_1.PropertyIds.PROP_STATE_TEXT);
+        return ids;
+    }
+    _readPointStatusRpm(address, sadr, objects, texts) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const request = objects.map(({ type, instance }) => ({ objectId: { type, instance }, properties: this._statusProperties(type, texts).map((id) => ({ id })) }));
+            const data = yield this.readPropertyMultiple(address, sadr, request);
+            const byKey = new Map(((data === null || data === void 0 ? void 0 : data.values) || []).map((el) => [`${el.objectId.type}:${el.objectId.instance}`, el]));
+            return objects.map((object) => {
+                const status = { type: Number(object.type), instance: Number(object.instance) };
+                const found = byKey.get(`${object.type}:${object.instance}`);
+                let readable = 0;
+                for (const property of (found === null || found === void 0 ? void 0 : found.values) || [])
+                    if (this._setStatusProperty(status, property.id, property.value))
+                        readable++;
+                if (!readable)
+                    status.error = "aucune propriété d'état lisible";
+                return status;
+            });
+        });
+    }
+    _readPointStatusRp(address, sadr, object, texts) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const status = { type: Number(object.type), instance: Number(object.instance) };
+            let readable = 0;
+            let firstError = "";
+            for (const id of this._statusProperties(object.type, texts)) {
+                try {
+                    const data = yield this.readProperty(address, sadr, { type: object.type, instance: object.instance }, id);
+                    if (this._setStatusProperty(status, id, data === null || data === void 0 ? void 0 : data.values))
+                        readable++;
+                }
+                catch (error) {
+                    if (isFatalReadError(error))
+                        throw error;
+                    firstError = firstError || (error === null || error === void 0 ? void 0 : error.message) || String(error);
+                    if (/ERR_TIMEOUT/i.test(firstError))
+                        break; // objet ou automate muet : inutile d'attendre chaque propriété
+                }
+            }
+            if (!readable)
+                status.error = firstError || "aucune propriété d'état lisible";
+            return status;
+        });
+    }
+    /** range une propriété lue dans `status` ; false si elle est absente ou en erreur */
+    _setStatusProperty(status, id, raw) {
+        var _a;
+        const values = Array.isArray(raw) ? raw : [];
+        const ERROR_TAG = 105; // erreur d'une propriété dans une réponse ReadPropertyMultiple
+        if (values.length === 0 || values.some((v) => { var _a, _b; return (v === null || v === void 0 ? void 0 : v.type) === ERROR_TAG || ((_a = v === null || v === void 0 ? void 0 : v.value) === null || _a === void 0 ? void 0 : _a.errorClass) !== undefined || ((_b = v === null || v === void 0 ? void 0 : v.value) === null || _b === void 0 ? void 0 : _b.type) === "BacnetError"; }))
+            return false;
+        const value = (_a = values[0]) === null || _a === void 0 ? void 0 : _a.value;
+        switch (Number(id)) {
+            case GlobalVariables_1.PropertyIds.PROP_STATUS_FLAGS: {
+                const byte = Array.isArray(value === null || value === void 0 ? void 0 : value.value) ? value.value[0] : undefined;
+                if (typeof byte !== "number")
+                    return false;
+                status.flags = { inAlarm: !!(byte & 1), fault: !!(byte & 2), overridden: !!(byte & 4), outOfService: !!(byte & 8) };
+                return true;
+            }
+            case GlobalVariables_1.PropertyIds.PROP_RELIABILITY:
+                if (typeof value !== "number")
+                    return false;
+                status.reliability = value;
+                return true;
+            case GlobalVariables_1.PropertyIds.PROP_ACTIVE_TEXT:
+                status.activeText = String(value !== null && value !== void 0 ? value : "");
+                return true;
+            case GlobalVariables_1.PropertyIds.PROP_INACTIVE_TEXT:
+                status.inactiveText = String(value !== null && value !== void 0 ? value : "");
+                return true;
+            case GlobalVariables_1.PropertyIds.PROP_STATE_TEXT:
+                status.stateText = values.map((v) => { var _a; return String((_a = v === null || v === void 0 ? void 0 : v.value) !== null && _a !== void 0 ? _a : ""); });
+                return true;
+            default:
+                return false;
+        }
+    }
     /** Rend le compteur d'échecs : remis à zéro si l'automate répond encore, sinon la lecture s'arrête. */
     _checkDeviceAfterFailures(device, failures, threshold, stage) {
         return __awaiter(this, void 0, void 0, function* () {
@@ -1463,7 +1599,10 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
                 }
                 catch (error) {
                     this._debug("writeProperty", "Type attempt failed", error);
-                    lastError = error;
+                    // un « type refusé » (Class:2 Code:9) des essais suivants ne doit pas masquer le vrai refus (lecture seule…)
+                    const isTypeError = (e) => /Class:2\b.*Code:9\b/.test(String((e === null || e === void 0 ? void 0 : e.message) || e));
+                    if (lastError === null || isTypeError(lastError))
+                        lastError = error;
                 }
             }
             if (!success) {

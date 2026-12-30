@@ -80,7 +80,7 @@ const METHOD_LANES: Record<string, Lane> = {
 };
 
 /** lectures sans effet de bord : une requête identique en cours peut être partagée */
-const COALESCABLE = new Set(["_getDeviceObjectList", "getItemListByFragment", "_getObjectDetail", "_getPropertyValue", "getDeviceId", "pingDevice"]);
+const COALESCABLE = new Set(["_getDeviceObjectList", "getItemListByFragment", "_getObjectDetail", "_getPropertyValue", "getDeviceId", "pingDevice", "getPointStatus"]);
 
 export function laneOf(name: string): Lane {
 	return METHOD_LANES[name] || "read";

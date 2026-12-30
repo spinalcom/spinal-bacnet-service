@@ -97,4 +97,47 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         strict_1.default.equal(object.priorityArray[7], null, `objet ${objectId.type}:${objectId.instance} non relâché`);
     }
 }));
+(0, node_test_1.test)("écriture refusée par une entrée : la raison est « lecture seule », pas le type du dernier essai", () => __awaiter(void 0, void 0, void 0, function* () {
+    const request = { address: "127.0.0.2", deviceId: 701, objectId: { type: 0, instance: 2 }, value: 20, id: 1, priority: 8 };
+    yield strict_1.default.rejects(BacnetUtilities_1.default.writeProperty(request), /Class:2 - Code:40/);
+}));
+(0, node_test_1.test)("état réel d'un point : Status_Flags, fiabilité et libellés, avec et sans ReadPropertyMultiple", () => __awaiter(void 0, void 0, void 0, function* () {
+    const ai = sims[0].objects.get("0:1");
+    Object.assign(ai, { overridden: true, fault: true });
+    const device = { address: "127.0.0.2", deviceId: 701, SADR: "" };
+    const objects = [{ type: 0, instance: 1 }, { type: 4, instance: 1 }, { type: 19, instance: 1 }, { type: 0, instance: 999 }];
+    const check = (results) => {
+        const [a, b, m, unknown] = results;
+        strict_1.default.deepEqual(a.flags, { inAlarm: false, fault: true, overridden: true, outOfService: false });
+        strict_1.default.equal(a.reliability, 7);
+        strict_1.default.equal(a.activeText, undefined);
+        strict_1.default.deepEqual(b.flags, { inAlarm: false, fault: false, overridden: false, outOfService: false });
+        strict_1.default.equal(b.activeText, "Marche");
+        strict_1.default.equal(b.inactiveText, "Arrêt");
+        strict_1.default.ok(m.stateText.length >= 2, "libellés du multi-états");
+        strict_1.default.ok(unknown.error, "objet inconnu signalé, sans faire échouer les autres");
+        strict_1.default.equal(unknown.flags, undefined);
+    };
+    try {
+        check(yield BacnetUtilities_1.default.getPointStatus(device, objects, { texts: true }));
+        BacnetUtilities_1.default._setCachedCapability("rpm", device, false);
+        check(yield BacnetUtilities_1.default.getPointStatus(device, objects, { texts: true }));
+    }
+    finally {
+        BacnetUtilities_1.default._setCachedCapability("rpm", device, true);
+        Object.assign(ai, { overridden: false, fault: false });
+    }
+}));
+(0, node_test_1.test)("arrêt du service : les abonnements COV restants sont annulés auprès de l'automate", () => __awaiter(void 0, void 0, void 0, function* () {
+    const cov = cov_1.SpinalCov.getInstance();
+    const ipc = { server: { emit: () => undefined } };
+    cov.emit("message", { data: { eventName: "subscribe", data: [{ ip: "127.0.0.2", object: { type: 0, instance: 2 } }] }, ipc, socket: { socketId: "stop" } });
+    yield sleep(300);
+    strict_1.default.ok(sims[0].subs.some((s) => s.objectKey === "0:2"), "abonnement en place");
+    const { total, cancelled } = yield cov.cancelAll(1000);
+    strict_1.default.ok(total >= 1);
+    strict_1.default.equal(cancelled, total);
+    strict_1.default.equal(sims[0].subs.length, 0, "plus aucun abonnement dans l'automate");
+    strict_1.default.equal(cov.renewalTimers.size, 0, "plus de renouvellement");
+}));
 //# sourceMappingURL=simulator-integration.test.js.map
