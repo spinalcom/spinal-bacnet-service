@@ -80,8 +80,27 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     discoverDevices(options?: IDiscoverDevicesOptions): Promise<IDevice[]>;
     private _listenClientErrorEvent;
     [CLIENT_RESET_EVENT](): bacnet;
+    /**
+     * Taille maximale de paquet demandée aux automates dont les grandes réponses se perdent (clé : adresse + SADR).
+     * `maxApdu` absent : la réduction a été essayée sans succès, inutile de la retenter à chaque lecture.
+     */
+    private _packetLimits;
+    private readonly _PACKET_LIMIT_TTL_MS;
+    private readonly _PACKET_RETRY_PAUSE_MS;
+    private readonly _REDUCED_MAX_APDU;
+    /** La réponse peut-elle dépasser 1024 octets ? Estimation : une propriété texte ~64 octets, les autres ~16. */
+    private _mayExceedReducedPacket;
+    /**
+     * Un VPN ou un tunnel peut perdre les paquets de ~1500 octets : l'automate répond, mais sa réponse n'arrive
+     * jamais et la lecture finit en ERR_TIMEOUT. Une lecture à grande réponse sans réponse est donc retentée une
+     * fois en 1024 octets ; si elle passe, la limite est retenue pour les lectures suivantes de cet automate.
+     * Les petites lectures ne sont pas retentées : un automate éteint ne coûte pas plus cher au polling.
+     */
+    private _readWithPacketLimit;
     readPropertyMultiple(address: string, sadr: any, requestArray: IRequestArray | IRequestArray[]): Promise<IReadPropertyMultiple>;
+    private _sendReadPropertyMultiple;
     readProperty(address: string, sadr: any, objectId: IObjectId, propertyId: number | string, clientOptions?: any): Promise<IReadProperty>;
+    private _sendReadProperty;
     deviceIsAvailable(device: IDevice): Promise<boolean>;
     _getDeviceObjectList(device: IDevice, SENSOR_TYPES: Array<number>, getListUsingFragment?: boolean): Promise<IObjectId[]>;
     /**

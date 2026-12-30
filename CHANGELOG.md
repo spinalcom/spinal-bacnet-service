@@ -2,6 +2,10 @@
 
 ## Non publié
 
+### Grandes réponses perdues (VPN, tunnel)
+- Un réseau qui perd les paquets de ~1500 octets faisait échouer la lecture groupée de la liste d'objets et du détail des points : 3 s d'attente par paquet, puis lecture élément par élément (plusieurs minutes par automate). Une lecture à grande réponse restée sans réponse est maintenant retentée une fois en 1024 octets ; si elle passe, la limite est retenue 24 h pour cet automate et signalée dans le log.
+- Les petites lectures (polling, disponibilité) ne sont pas retentées. Un automate qui ne répond pas non plus en 1024 octets n'est pas retenté avant 5 min.
+
 ### Dépendances et tests automatiques
 - `brace-expansion` mis à jour : plus de vulnérabilité connue hors développement.
 - GitHub Actions : compilation et tests à chaque push et pull request.

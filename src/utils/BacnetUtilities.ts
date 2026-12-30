@@ -777,8 +777,79 @@ class BacnetUtilitiesClass extends EventEmitter {
 	////                  READ BACNET DATA                        //
 	////////////////////////////////////////////////////////////////
 
+	/**
+	 * Taille maximale de paquet demandée aux automates dont les grandes réponses se perdent (clé : adresse + SADR).
+	 * `maxApdu` absent : la réduction a été essayée sans succès, inutile de la retenter à chaque lecture.
+	 */
+	private _packetLimits = new Map<string, { maxApdu?: number; until: number }>();
+	private readonly _PACKET_LIMIT_TTL_MS = 24 * 60 * 60 * 1000;
+	private readonly _PACKET_RETRY_PAUSE_MS = 5 * 60 * 1000;
+	private readonly _REDUCED_MAX_APDU = bacnet.enum.MaxApduLengthAccepted.OCTETS_1024;
+
+	/** La réponse peut-elle dépasser 1024 octets ? Estimation : une propriété texte ~64 octets, les autres ~16. */
+	private _mayExceedReducedPacket(requests: IRequestArray[]): boolean {
+		const lists: number[] = [PropertyIds.PROP_OBJECT_LIST, PropertyIds.PROP_STATE_TEXT];
+		const texts: number[] = [PropertyIds.PROP_OBJECT_NAME, PropertyIds.PROP_DESCRIPTION];
+		let size = 0;
+		for (const { properties } of requests) {
+			for (const property of properties) {
+				const id = Number(property.id);
+				if (lists.includes(id)) return true;
+				size += texts.includes(id) ? 64 : 16;
+			}
+		}
+		return size > 1024;
+	}
+
+	/**
+	 * Un VPN ou un tunnel peut perdre les paquets de ~1500 octets : l'automate répond, mais sa réponse n'arrive
+	 * jamais et la lecture finit en ERR_TIMEOUT. Une lecture à grande réponse sans réponse est donc retentée une
+	 * fois en 1024 octets ; si elle passe, la limite est retenue pour les lectures suivantes de cet automate.
+	 * Les petites lectures ne sont pas retentées : un automate éteint ne coûte pas plus cher au polling.
+	 */
+	private async _readWithPacketLimit<T>(address: string, sadr: any, mayBeLarge: boolean, send: (maxApdu?: number) => Promise<T>): Promise<T> {
+		const key = `${address}|${sadr && typeof sadr === "object" && Object.keys(sadr).length > 0 ? JSON.stringify(sadr) : ""}`;
+		const activeLimit = () => {
+			const entry = this._packetLimits.get(key);
+			return entry && entry.until > Date.now() ? entry : undefined;
+		};
+
+		const known = activeLimit();
+		if (known?.maxApdu !== undefined) return send(known.maxApdu);
+
+		try {
+			return await send();
+		} catch (error: any) {
+			if (!mayBeLarge || !/ERR_TIMEOUT/i.test(String(error?.message || error))) throw error;
+
+			// une lecture parallèle a pu trancher pendant l'attente
+			const current = activeLimit();
+			if (current && current.maxApdu === undefined) throw error;
+			throwIfCancelled();
+
+			let data: T;
+			try {
+				data = await send(this._REDUCED_MAX_APDU);
+			} catch (retryError: any) {
+				if (!/ERR_TIMEOUT/i.test(String(retryError?.message || retryError))) throw retryError;
+				if (activeLimit()?.maxApdu === undefined) this._packetLimits.set(key, { until: Date.now() + this._PACKET_RETRY_PAUSE_MS });
+				throw error;
+			}
+
+			if (activeLimit()?.maxApdu === undefined) {
+				console.warn(`[BACnet] ${address} : les grandes réponses se perdent sur le réseau (VPN ou tunnel ?), paquets limités à 1024 octets pour cet automate.`);
+			}
+			this._packetLimits.set(key, { maxApdu: this._REDUCED_MAX_APDU, until: Date.now() + this._PACKET_LIMIT_TTL_MS });
+			return data;
+		}
+	}
+
 	public readPropertyMultiple(address: string, sadr: any, requestArray: IRequestArray | IRequestArray[]): Promise<IReadPropertyMultiple> {
 		const requests = Array.isArray(requestArray) ? requestArray : [requestArray];
+		return this._readWithPacketLimit(address, sadr, this._mayExceedReducedPacket(requests), (maxApdu) => this._sendReadPropertyMultiple(address, sadr, requests, maxApdu));
+	}
+
+	private _sendReadPropertyMultiple(address: string, sadr: any, requests: IRequestArray[], maxApdu?: number): Promise<IReadPropertyMultiple> {
 		this._debug("readPropertyMultiple", "Request start", {
 			status: "pending",
 			address,
@@ -789,10 +860,9 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return new Promise(async (resolve, reject) => {
 			try {
 				const client = this.getClient();
-				requestArray = requests;
 				if (sadr && typeof sadr == "object") sadr = Object.keys(sadr).length === 0 ? null : sadr;
 
-				client.readPropertyMultiple(address, sadr, requestArray, (err: Error, data: any) => {
+				const onResponse = (err: Error, data: any) => {
 					if (err) {
 						this._debug("readPropertyMultiple", "Request complete", { status: "error", address, error: err.message || err });
 						reject(err);
@@ -806,7 +876,10 @@ class BacnetUtilitiesClass extends EventEmitter {
 						values: this._summarizeReadPropertyMultipleResponse(data),
 					});
 					resolve(data);
-				});
+				};
+
+				if (maxApdu === undefined) client.readPropertyMultiple(address, sadr, requests, onResponse);
+				else client.readPropertyMultiple(address, sadr, requests, { maxApdu }, onResponse);
 			} catch (error) {
 				this._debug("readPropertyMultiple", "Request complete", { status: "error", address, error });
 				reject(error);
@@ -815,6 +888,13 @@ class BacnetUtilitiesClass extends EventEmitter {
 	}
 
 	public async readProperty(address: string, sadr: any, objectId: IObjectId, propertyId: number | string, clientOptions?: any): Promise<IReadProperty> {
+		// taille imposée par l'appelant : respectée telle quelle
+		if (clientOptions?.maxApdu !== undefined) return this._sendReadProperty(address, sadr, objectId, propertyId, clientOptions);
+		const mayBeLarge = clientOptions?.arrayIndex === undefined && this._mayExceedReducedPacket([{ objectId, properties: [{ id: propertyId }] } as IRequestArray]);
+		return this._readWithPacketLimit(address, sadr, mayBeLarge, (maxApdu) => this._sendReadProperty(address, sadr, objectId, propertyId, maxApdu === undefined ? clientOptions : { ...clientOptions, maxApdu }));
+	}
+
+	private async _sendReadProperty(address: string, sadr: any, objectId: IObjectId, propertyId: number | string, clientOptions?: any): Promise<IReadProperty> {
 		this._debug("readProperty", "Request start", { status: "pending", address, SADR: sadr, objectId, propertyId, options: clientOptions });
 		const client = this.getClient();
 		const options = clientOptions || {};

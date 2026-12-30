@@ -590,6 +590,17 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
         this._LOST_DEVICE_LIST_ITEMS = 3;
         /** nombre de cibles sondées en parallèle à la fin d'une découverte unicast */
         this._DISCOVERY_PROBE_CONCURRENCY = Number.parseInt(process.env.BACNET_DISCOVERY_PROBE_CONCURRENCY || "", 10) || 8;
+        ////////////////////////////////////////////////////////////////
+        ////                  READ BACNET DATA                        //
+        ////////////////////////////////////////////////////////////////
+        /**
+         * Taille maximale de paquet demandée aux automates dont les grandes réponses se perdent (clé : adresse + SADR).
+         * `maxApdu` absent : la réduction a été essayée sans succès, inutile de la retenter à chaque lecture.
+         */
+        this._packetLimits = new Map();
+        this._PACKET_LIMIT_TTL_MS = 24 * 60 * 60 * 1000;
+        this._PACKET_RETRY_PAUSE_MS = 5 * 60 * 1000;
+        this._REDUCED_MAX_APDU = bacstack_1.default.enum.MaxApduLengthAccepted.OCTETS_1024;
         this._capabilityCache = new Map();
         this._CAPABILITY_TTL_MS = 60 * 60 * 1000;
     }
@@ -768,11 +779,73 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
         this._debug("CLIENT_RESET_EVENT", "Shared BACnet client reset complete");
         return this._client;
     }
-    ////////////////////////////////////////////////////////////////
-    ////                  READ BACNET DATA                        //
-    ////////////////////////////////////////////////////////////////
+    /** La réponse peut-elle dépasser 1024 octets ? Estimation : une propriété texte ~64 octets, les autres ~16. */
+    _mayExceedReducedPacket(requests) {
+        const lists = [GlobalVariables_1.PropertyIds.PROP_OBJECT_LIST, GlobalVariables_1.PropertyIds.PROP_STATE_TEXT];
+        const texts = [GlobalVariables_1.PropertyIds.PROP_OBJECT_NAME, GlobalVariables_1.PropertyIds.PROP_DESCRIPTION];
+        let size = 0;
+        for (const { properties } of requests) {
+            for (const property of properties) {
+                const id = Number(property.id);
+                if (lists.includes(id))
+                    return true;
+                size += texts.includes(id) ? 64 : 16;
+            }
+        }
+        return size > 1024;
+    }
+    /**
+     * Un VPN ou un tunnel peut perdre les paquets de ~1500 octets : l'automate répond, mais sa réponse n'arrive
+     * jamais et la lecture finit en ERR_TIMEOUT. Une lecture à grande réponse sans réponse est donc retentée une
+     * fois en 1024 octets ; si elle passe, la limite est retenue pour les lectures suivantes de cet automate.
+     * Les petites lectures ne sont pas retentées : un automate éteint ne coûte pas plus cher au polling.
+     */
+    _readWithPacketLimit(address, sadr, mayBeLarge, send) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b;
+            const key = `${address}|${sadr && typeof sadr === "object" && Object.keys(sadr).length > 0 ? JSON.stringify(sadr) : ""}`;
+            const activeLimit = () => {
+                const entry = this._packetLimits.get(key);
+                return entry && entry.until > Date.now() ? entry : undefined;
+            };
+            const known = activeLimit();
+            if ((known === null || known === void 0 ? void 0 : known.maxApdu) !== undefined)
+                return send(known.maxApdu);
+            try {
+                return yield send();
+            }
+            catch (error) {
+                if (!mayBeLarge || !/ERR_TIMEOUT/i.test(String((error === null || error === void 0 ? void 0 : error.message) || error)))
+                    throw error;
+                // une lecture parallèle a pu trancher pendant l'attente
+                const current = activeLimit();
+                if (current && current.maxApdu === undefined)
+                    throw error;
+                (0, requestContext_1.throwIfCancelled)();
+                let data;
+                try {
+                    data = yield send(this._REDUCED_MAX_APDU);
+                }
+                catch (retryError) {
+                    if (!/ERR_TIMEOUT/i.test(String((retryError === null || retryError === void 0 ? void 0 : retryError.message) || retryError)))
+                        throw retryError;
+                    if (((_a = activeLimit()) === null || _a === void 0 ? void 0 : _a.maxApdu) === undefined)
+                        this._packetLimits.set(key, { until: Date.now() + this._PACKET_RETRY_PAUSE_MS });
+                    throw error;
+                }
+                if (((_b = activeLimit()) === null || _b === void 0 ? void 0 : _b.maxApdu) === undefined) {
+                    console.warn(`[BACnet] ${address} : les grandes réponses se perdent sur le réseau (VPN ou tunnel ?), paquets limités à 1024 octets pour cet automate.`);
+                }
+                this._packetLimits.set(key, { maxApdu: this._REDUCED_MAX_APDU, until: Date.now() + this._PACKET_LIMIT_TTL_MS });
+                return data;
+            }
+        });
+    }
     readPropertyMultiple(address, sadr, requestArray) {
         const requests = Array.isArray(requestArray) ? requestArray : [requestArray];
+        return this._readWithPacketLimit(address, sadr, this._mayExceedReducedPacket(requests), (maxApdu) => this._sendReadPropertyMultiple(address, sadr, requests, maxApdu));
+    }
+    _sendReadPropertyMultiple(address, sadr, requests, maxApdu) {
         this._debug("readPropertyMultiple", "Request start", {
             status: "pending",
             address,
@@ -783,10 +856,9 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
         return new Promise((resolve, reject) => __awaiter(this, void 0, void 0, function* () {
             try {
                 const client = this.getClient();
-                requestArray = requests;
                 if (sadr && typeof sadr == "object")
                     sadr = Object.keys(sadr).length === 0 ? null : sadr;
-                client.readPropertyMultiple(address, sadr, requestArray, (err, data) => {
+                const onResponse = (err, data) => {
                     var _a;
                     if (err) {
                         this._debug("readPropertyMultiple", "Request complete", { status: "error", address, error: err.message || err });
@@ -800,7 +872,11 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
                         values: this._summarizeReadPropertyMultipleResponse(data),
                     });
                     resolve(data);
-                });
+                };
+                if (maxApdu === undefined)
+                    client.readPropertyMultiple(address, sadr, requests, onResponse);
+                else
+                    client.readPropertyMultiple(address, sadr, requests, { maxApdu }, onResponse);
             }
             catch (error) {
                 this._debug("readPropertyMultiple", "Request complete", { status: "error", address, error });
@@ -809,6 +885,15 @@ class BacnetUtilitiesClass extends node_events_1.EventEmitter {
         }));
     }
     readProperty(address, sadr, objectId, propertyId, clientOptions) {
+        return __awaiter(this, void 0, void 0, function* () {
+            // taille imposée par l'appelant : respectée telle quelle
+            if ((clientOptions === null || clientOptions === void 0 ? void 0 : clientOptions.maxApdu) !== undefined)
+                return this._sendReadProperty(address, sadr, objectId, propertyId, clientOptions);
+            const mayBeLarge = (clientOptions === null || clientOptions === void 0 ? void 0 : clientOptions.arrayIndex) === undefined && this._mayExceedReducedPacket([{ objectId, properties: [{ id: propertyId }] }]);
+            return this._readWithPacketLimit(address, sadr, mayBeLarge, (maxApdu) => this._sendReadProperty(address, sadr, objectId, propertyId, maxApdu === undefined ? clientOptions : Object.assign(Object.assign({}, clientOptions), { maxApdu })));
+        });
+    }
+    _sendReadProperty(address, sadr, objectId, propertyId, clientOptions) {
         return __awaiter(this, void 0, void 0, function* () {
             this._debug("readProperty", "Request start", { status: "pending", address, SADR: sadr, objectId, propertyId, options: clientOptions });
             const client = this.getClient();
