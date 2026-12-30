@@ -124,6 +124,26 @@ test("état réel d'un point : Status_Flags, fiabilité et libellés, avec et sa
 	}
 });
 
+test("état et valeur lus ensemble, avec et sans ReadPropertyMultiple", async () => {
+	const device = { address: "127.0.0.2", deviceId: 701, SADR: "" } as any;
+	const objects = [{ type: 3, instance: 1 }, { type: 0, instance: 2 }, { type: 19, instance: 1 }];
+	const check = ([bi, ai, mv]: any[]) => {
+		assert.equal(bi.value, false);
+		assert.equal(bi.flags.inAlarm, true);
+		assert.equal(ai.value, 18.5);
+		assert.equal(mv.value, 2);
+	};
+	try {
+		check(await BacnetUtilities.getPointStatus(device, objects, { values: true }));
+		(BacnetUtilities as any)._setCachedCapability("rpm", device, false);
+		check(await BacnetUtilities.getPointStatus(device, objects, { values: true }));
+	} finally {
+		(BacnetUtilities as any)._setCachedCapability("rpm", device, true);
+	}
+	const [plain] = await BacnetUtilities.getPointStatus(device, objects);
+	assert.equal(plain.value, undefined, "valeur seulement sur demande");
+});
+
 test("arrêt du service : les abonnements COV restants sont annulés auprès de l'automate", async () => {
 	const cov: any = SpinalCov.getInstance();
 	const ipc = { server: { emit: () => undefined } };

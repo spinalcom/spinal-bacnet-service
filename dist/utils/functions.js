@@ -192,11 +192,11 @@ function runBacnetFunction(name, parameters) {
             return {
                 protocol: constants_1.IPC_PROTOCOL_VERSION,
                 version: SERVICE_VERSION,
-                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority", "pointStatus"],
+                capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority", "pointStatus", "pointValues"],
             };
         }
         if (name === constants_1.HEALTH_REQUEST)
-            return Object.assign({ version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()) }, scheduler.stats());
+            return Object.assign({ version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()), reducedPackets: BacnetUtilities_1.default.reducedPacketDevices() }, scheduler.stats());
         const fn = BacnetUtilities_1.default[name];
         if (typeof fn !== "function" || !isRemotelyCallable(name))
             throw new Error(`Bacnet utility function ${name} not found.`);

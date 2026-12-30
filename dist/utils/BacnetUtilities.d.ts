@@ -88,6 +88,11 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     private readonly _PACKET_LIMIT_TTL_MS;
     private readonly _PACKET_RETRY_PAUSE_MS;
     private readonly _REDUCED_MAX_APDU;
+    /** automates lus en paquets réduits (santé du service) : le réseau perd leurs grandes réponses */
+    reducedPacketDevices(): {
+        address: string;
+        maxBytes: number;
+    }[];
     /** La réponse peut-elle dépasser 1024 octets ? Estimation : une propriété texte ~64 octets, les autres ~16. */
     private _mayExceedReducedPacket;
     /**
@@ -118,6 +123,13 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     getItemListByFragment(device: IDevice, objectId: IObjectId): Promise<IObjectId[]>;
     private _readObjectListLength;
     private _readObjectListItem;
+    /** éléments d'Object_List demandés par requête : réduit si l'automate refuse, 1 = élément par élément */
+    private readonly _OBJECT_LIST_BATCHES;
+    /**
+     * Lit plusieurs éléments d'Object_List en une requête (ReadPropertyMultiple avec index). Rend les éléments par
+     * index ; ceux que l'automate n'a pas donnés sont absents. Rejette si la réponse n'est pas celle demandée.
+     */
+    private _readObjectListBatch;
     private _readObjectListByIndex;
     private _readObjectListUntilEnd;
     private _dedupeObjectList;
@@ -127,10 +139,12 @@ declare class BacnetUtilitiesClass extends EventEmitter {
     /**
      * État réel des objets : Status_Flags (alarme, défaut, forcé localement, hors service) et Reliability.
      * `texts` : lit aussi les libellés des états (State_Text, Active_Text, Inactive_Text).
+     * `values` : lit aussi Present_Value, dans la même requête.
      * Une propriété absente de l'objet n'est pas une erreur : elle est simplement omise.
      */
     getPointStatus(device: IDevice, objects: IObjectId[], options?: {
         texts?: boolean;
+        values?: boolean;
     }): Promise<IPointStatus[]>;
     private _statusProperties;
     private _readPointStatusRpm;

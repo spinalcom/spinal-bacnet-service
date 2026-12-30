@@ -128,6 +128,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         Object.assign(ai, { overridden: false, fault: false });
     }
 }));
+(0, node_test_1.test)("état et valeur lus ensemble, avec et sans ReadPropertyMultiple", () => __awaiter(void 0, void 0, void 0, function* () {
+    const device = { address: "127.0.0.2", deviceId: 701, SADR: "" };
+    const objects = [{ type: 3, instance: 1 }, { type: 0, instance: 2 }, { type: 19, instance: 1 }];
+    const check = ([bi, ai, mv]) => {
+        strict_1.default.equal(bi.value, false);
+        strict_1.default.equal(bi.flags.inAlarm, true);
+        strict_1.default.equal(ai.value, 18.5);
+        strict_1.default.equal(mv.value, 2);
+    };
+    try {
+        check(yield BacnetUtilities_1.default.getPointStatus(device, objects, { values: true }));
+        BacnetUtilities_1.default._setCachedCapability("rpm", device, false);
+        check(yield BacnetUtilities_1.default.getPointStatus(device, objects, { values: true }));
+    }
+    finally {
+        BacnetUtilities_1.default._setCachedCapability("rpm", device, true);
+    }
+    const [plain] = yield BacnetUtilities_1.default.getPointStatus(device, objects);
+    strict_1.default.equal(plain.value, undefined, "valeur seulement sur demande");
+}));
 (0, node_test_1.test)("arrêt du service : les abonnements COV restants sont annulés auprès de l'automate", () => __awaiter(void 0, void 0, void 0, function* () {
     const cov = cov_1.SpinalCov.getInstance();
     const ipc = { server: { emit: () => undefined } };

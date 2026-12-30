@@ -199,10 +199,10 @@ async function runBacnetFunction(name: string, parameters: any[]): Promise<any> 
 		return {
 			protocol: IPC_PROTOCOL_VERSION,
 			version: SERVICE_VERSION,
-			capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority", "pointStatus"],
+			capabilities: ["deadline", "cancel", "progress", "heartbeat", "priorityQueue", "coalescing", "objectListCount", "releasePriority", "pointStatus", "pointValues"],
 		};
 	}
-	if (name === HEALTH_REQUEST) return { version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()), ...scheduler.stats() };
+	if (name === HEALTH_REQUEST) return { version: SERVICE_VERSION, uptimeS: Math.round(process.uptime()), reducedPackets: BacnetUtilities.reducedPacketDevices(), ...scheduler.stats() };
 
 	const fn = (BacnetUtilities as any)[name];
 	if (typeof fn !== "function" || !isRemotelyCallable(name)) throw new Error(`Bacnet utility function ${name} not found.`);

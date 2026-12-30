@@ -1,6 +1,7 @@
 export interface IRequestArray {
    objectId: { type: string | number; instance: string | number };
-   properties: Array<{ id: number | string }>
+   /** `index` : élément d'une propriété tableau (absent : la propriété entière) */
+   properties: Array<{ id: number | string; index?: number }>
 }
 
 export interface IWriteRequest {

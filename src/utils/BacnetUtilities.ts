@@ -548,7 +548,8 @@ class BacnetUtilitiesClass extends EventEmitter {
 	}
 
 	private async _recoverDeviceObjectListFromError(error: any, device: IDevice, objectId: IObjectId, deviceAddress: string, deviceAcceptSegmentation: boolean): Promise<any> {
-		if (error?.message?.match(/reason:4/i) || error?.message?.match(/err_timeout/i)) {
+		// Abort 4 : segmentation non supportée ; Abort 1 : réponse trop longue pour l'automate
+		if (error?.message?.match(/reason:[14]\b/i) || error?.message?.match(/err_timeout/i)) {
 			return this.getItemListByFragment(device, objectId);
 		}
 
@@ -786,6 +787,14 @@ class BacnetUtilitiesClass extends EventEmitter {
 	private readonly _PACKET_RETRY_PAUSE_MS = 5 * 60 * 1000;
 	private readonly _REDUCED_MAX_APDU = bacnet.enum.MaxApduLengthAccepted.OCTETS_1024;
 
+	/** automates lus en paquets réduits (santé du service) : le réseau perd leurs grandes réponses */
+	public reducedPacketDevices(): { address: string; maxBytes: number }[] {
+		const now = Date.now();
+		return Array.from(this._packetLimits.entries())
+			.filter(([, limit]) => limit.maxApdu !== undefined && limit.until > now)
+			.map(([key]) => ({ address: key.split("|")[0], maxBytes: 1024 }));
+	}
+
 	/** La réponse peut-elle dépasser 1024 octets ? Estimation : une propriété texte ~64 octets, les autres ~16. */
 	private _mayExceedReducedPacket(requests: IRequestArray[]): boolean {
 		const lists: number[] = [PropertyIds.PROP_OBJECT_LIST, PropertyIds.PROP_STATE_TEXT];
@@ -794,7 +803,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 		for (const { properties } of requests) {
 			for (const property of properties) {
 				const id = Number(property.id);
-				if (lists.includes(id)) return true;
+				if (lists.includes(id) && property.index === undefined) return true; // un seul élément demandé : petite réponse
 				size += texts.includes(id) ? 64 : 16;
 			}
 		}
@@ -1001,27 +1010,73 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return Array.isArray(data?.values) ? data.values : [];
 	}
 
+	/** éléments d'Object_List demandés par requête : réduit si l'automate refuse, 1 = élément par élément */
+	private readonly _OBJECT_LIST_BATCHES = [25, 8, 1];
+
+	/**
+	 * Lit plusieurs éléments d'Object_List en une requête (ReadPropertyMultiple avec index). Rend les éléments par
+	 * index ; ceux que l'automate n'a pas donnés sont absents. Rejette si la réponse n'est pas celle demandée.
+	 */
+	private async _readObjectListBatch(device: IDevice, deviceAddress: string, objectId: IObjectId, from: number, to: number): Promise<Map<number, any>> {
+		const properties = Array.from({ length: to - from + 1 }, (_, i) => ({ id: PropertyIds.PROP_OBJECT_LIST, index: from + i }));
+		const data: any = await this.readPropertyMultiple(deviceAddress, device.SADR, [{ objectId, properties }]);
+		const items = new Map<number, any>();
+		for (const property of data?.values?.[0]?.values || []) {
+			const [item, ...others] = property.value || [];
+			// un index ignoré par l'automate (liste entière, autre élément) fausserait la liste
+			if (others.length || !(property.index >= from && property.index <= to)) throw new Error("Object_List: unexpected answer to an indexed ReadPropertyMultiple");
+			if (item?.value && typeof item.value === "object" && item.value.instance !== undefined) items.set(property.index, item);
+		}
+		if (!items.size) throw new Error("Object_List: no item in the indexed ReadPropertyMultiple answer");
+		return items;
+	}
+
 	private async _readObjectListByIndex(device: IDevice, deviceAddress: string, objectId: IObjectId, length: number): Promise<IObjectId[]> {
 		const items: any[] = [];
 		let failed = 0;
 		let consecutiveFailures = 0;
+		const batches = (await this.deviceSupportsRpm(device)) ? [...this._OBJECT_LIST_BATCHES] : [1];
 
-		for (let index = 1; index <= length; index++) {
+		for (let from = 1; from <= length; ) {
 			throwIfCancelled();
-			let values: any[] | undefined;
-			for (let attempt = 0; attempt < 2 && values === undefined; attempt++) {
+			const to = Math.min(length, from + batches[0] - 1);
+			let batch = new Map<number, any>();
+			if (batches[0] > 1) {
 				try {
-					values = await this._readObjectListItem(device, deviceAddress, objectId, index);
+					batch = await this._readObjectListBatch(device, deviceAddress, objectId, from, to);
 				} catch (error: any) {
-					if (error?.name === "RequestCancelledError") throw error;
-					if (attempt === 1) failed++;
+					if (isFatalReadError(error)) throw error;
+					this._debug("getItemListByFragment", "Object_List batch refused, asking for fewer items", { address: deviceAddress, size: batches[0], error: error?.message });
+					batches.shift();
+					continue;
 				}
 			}
-			if (values) {
-				items.push(...values);
-				consecutiveFailures = 0;
-			} else consecutiveFailures = await this._checkDeviceAfterFailures(device, ++consecutiveFailures, this._LOST_DEVICE_LIST_ITEMS, "Object_List");
-			reportProgress({ stage: "objectList", done: index, total: length, failed: values === undefined });
+
+			// éléments absents du lot (ou lecture élément par élément) : une nouvelle tentative chacun
+			for (let index = from; index <= to; index++) {
+				if (batch.has(index)) {
+					items.push(batch.get(index));
+					consecutiveFailures = 0;
+					continue;
+				}
+				throwIfCancelled();
+				let values: any[] | undefined;
+				for (let attempt = 0; attempt < 2 && values === undefined; attempt++) {
+					try {
+						values = await this._readObjectListItem(device, deviceAddress, objectId, index);
+					} catch (error: any) {
+						if (error?.name === "RequestCancelledError") throw error;
+						if (attempt === 1) failed++;
+					}
+				}
+				if (values) {
+					items.push(...values);
+					consecutiveFailures = 0;
+				} else consecutiveFailures = await this._checkDeviceAfterFailures(device, ++consecutiveFailures, this._LOST_DEVICE_LIST_ITEMS, "Object_List");
+				reportProgress({ stage: "objectList", done: index, total: length, failed: values === undefined });
+			}
+			if (batch.has(to)) reportProgress({ stage: "objectList", done: to, total: length });
+			from = to + 1;
 		}
 
 		if (length > 0 && failed / length > this._MAX_FRAGMENT_FAILURE_RATIO) {
@@ -1138,9 +1193,10 @@ class BacnetUtilitiesClass extends EventEmitter {
 	/**
 	 * État réel des objets : Status_Flags (alarme, défaut, forcé localement, hors service) et Reliability.
 	 * `texts` : lit aussi les libellés des états (State_Text, Active_Text, Inactive_Text).
+	 * `values` : lit aussi Present_Value, dans la même requête.
 	 * Une propriété absente de l'objet n'est pas une erreur : elle est simplement omise.
 	 */
-	public async getPointStatus(device: IDevice, objects: IObjectId[], options: { texts?: boolean } = {}): Promise<IPointStatus[]> {
+	public async getPointStatus(device: IDevice, objects: IObjectId[], options: { texts?: boolean; values?: boolean } = {}): Promise<IPointStatus[]> {
 		const address = this._getRequiredDeviceAddress(device);
 		const useRpm = await this.deviceSupportsRpm(device);
 		const results: IPointStatus[] = [];
@@ -1153,7 +1209,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 			let read: IPointStatus[] | undefined;
 			if (useRpm) {
 				try {
-					read = await this._readPointStatusRpm(address, device.SADR, chunk, !!options.texts);
+					read = await this._readPointStatusRpm(address, device.SADR, chunk, options);
 				} catch (error: any) {
 					if (isFatalReadError(error)) throw error;
 				}
@@ -1163,7 +1219,7 @@ class BacnetUtilitiesClass extends EventEmitter {
 				read = [];
 				for (const object of chunk) {
 					throwIfCancelled();
-					const status = await this._readPointStatusRp(address, device.SADR, object, !!options.texts);
+					const status = await this._readPointStatusRp(address, device.SADR, object, options);
 					read.push(status);
 					if (!status.error) consecutiveFailures = 0;
 					else consecutiveFailures = await this._checkDeviceAfterFailures(device, ++consecutiveFailures, 2, "point status");
@@ -1176,16 +1232,17 @@ class BacnetUtilitiesClass extends EventEmitter {
 		return results;
 	}
 
-	private _statusProperties(type: string | number, texts: boolean): number[] {
+	private _statusProperties(type: string | number, { texts, values }: { texts?: boolean; values?: boolean }): number[] {
 		const ids = [PropertyIds.PROP_STATUS_FLAGS, PropertyIds.PROP_RELIABILITY];
+		if (values) ids.push(PropertyIds.PROP_PRESENT_VALUE);
 		if (!texts) return ids;
 		if ([3, 4, 5].includes(Number(type))) ids.push(PropertyIds.PROP_ACTIVE_TEXT, PropertyIds.PROP_INACTIVE_TEXT);
 		if ([13, 14, 19].includes(Number(type))) ids.push(PropertyIds.PROP_STATE_TEXT);
 		return ids;
 	}
 
-	private async _readPointStatusRpm(address: string, sadr: any, objects: IObjectId[], texts: boolean): Promise<IPointStatus[]> {
-		const request: any[] = objects.map(({ type, instance }) => ({ objectId: { type, instance }, properties: this._statusProperties(type, texts).map((id) => ({ id })) }));
+	private async _readPointStatusRpm(address: string, sadr: any, objects: IObjectId[], options: { texts?: boolean; values?: boolean }): Promise<IPointStatus[]> {
+		const request: any[] = objects.map(({ type, instance }) => ({ objectId: { type, instance }, properties: this._statusProperties(type, options).map((id) => ({ id })) }));
 		const data: any = await this.readPropertyMultiple(address, sadr, request);
 		const byKey = new Map<string, any>((data?.values || []).map((el: any) => [`${el.objectId.type}:${el.objectId.instance}`, el]));
 		return objects.map((object) => {
@@ -1198,11 +1255,11 @@ class BacnetUtilitiesClass extends EventEmitter {
 		});
 	}
 
-	private async _readPointStatusRp(address: string, sadr: any, object: IObjectId, texts: boolean): Promise<IPointStatus> {
+	private async _readPointStatusRp(address: string, sadr: any, object: IObjectId, options: { texts?: boolean; values?: boolean }): Promise<IPointStatus> {
 		const status: IPointStatus = { type: Number(object.type), instance: Number(object.instance) };
 		let readable = 0;
 		let firstError = "";
-		for (const id of this._statusProperties(object.type, texts)) {
+		for (const id of this._statusProperties(object.type, options)) {
 			try {
 				const data: any = await this.readProperty(address, sadr, { type: object.type, instance: object.instance }, id);
 				if (this._setStatusProperty(status, id, data?.values)) readable++;
@@ -1229,6 +1286,10 @@ class BacnetUtilitiesClass extends EventEmitter {
 				status.flags = { inAlarm: !!(byte & 1), fault: !!(byte & 2), overridden: !!(byte & 4), outOfService: !!(byte & 8) };
 				return true;
 			}
+			case PropertyIds.PROP_PRESENT_VALUE:
+				if (value === undefined || value === null) return false;
+				status.value = this._formatCurrentValue(this._getObjValue(values), status.type);
+				return true;
 			case PropertyIds.PROP_RELIABILITY:
 				if (typeof value !== "number") return false;
 				status.reliability = value;

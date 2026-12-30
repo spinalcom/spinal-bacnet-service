@@ -1,6 +1,16 @@
 # Changelog
 
-## Non publié
+## 1.4.0
+
+### Liste d'objets lue par lots
+- Automates qui ne savent pas envoyer leur liste d'objets en une fois : les éléments sont demandés par 25 dans une même requête (ReadPropertyMultiple avec index), puis par 8, puis un par un si l'automate refuse. Un élément manquant est relu seul.
+- Un automate qui répond « réponse trop longue » (Abort 1) passe aussi à cette lecture ; avant, la récupération échouait.
+
+### Valeurs avec l'état des points (capacité `pointValues`)
+- `getPointStatus(device, objects, { values: true })` lit aussi Present_Value, dans la même requête.
+
+### Santé
+- `reducedPackets` : automates lus en paquets de 1024 octets parce que le réseau perd leurs grandes réponses.
 
 ### Grandes réponses perdues (VPN, tunnel)
 - Un réseau qui perd les paquets de ~1500 octets faisait échouer la lecture groupée de la liste d'objets et du détail des points : 3 s d'attente par paquet, puis lecture élément par élément (plusieurs minutes par automate). Une lecture à grande réponse restée sans réponse est maintenant retentée une fois en 1024 octets ; si elle passe, la limite est retenue 24 h pour cet automate et signalée dans le log.

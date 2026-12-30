@@ -57,6 +57,43 @@ describe("Object_List lu par index", () => {
 		assert.equal(last.total, expectedCount("normal"));
 	});
 
+	test("éléments demandés par lots, lots réduits puis abandonnés si l'automate refuse", async () => {
+		const LENGTH = 60;
+		const utils = BacnetUtilities as any;
+		const item = (index: number) => ({ type: 12, value: { type: 0, instance: index } });
+		const run = async (maxBatch: number, answer: (index: number) => any = (index) => ({ id: 76, index, value: [item(index)] })) => {
+			const calls = { batches: [] as number[], single: 0 };
+			const originals = { rpm: utils.readPropertyMultiple, rp: utils.readProperty, support: utils.deviceSupportsRpm };
+			utils.deviceSupportsRpm = async () => true;
+			utils.readPropertyMultiple = async (_a: string, _s: any, [{ properties }]: any[]) => {
+				calls.batches.push(properties.length);
+				if (properties.length > maxBatch) throw new Error("BacnetAbort - Reason:4");
+				return { values: [{ values: properties.map((p: any) => answer(p.index)) }] };
+			};
+			utils.readProperty = async (_a: string, _s: any, _o: any, _p: any, { arrayIndex }: any) => {
+				if (arrayIndex === 0) return { values: [{ value: LENGTH }] };
+				calls.single++;
+				return { values: [item(arrayIndex)] };
+			};
+			try {
+				const list = await BacnetUtilities.getItemListByFragment({ address: "10.0.0.1", deviceId: 1 } as any, { type: 8, instance: 1 });
+				assert.deepEqual(list.map((o: any) => o.value.instance), Array.from({ length: LENGTH }, (_, i) => i + 1), "liste complète et dans l'ordre");
+			} finally {
+				Object.assign(utils, { readPropertyMultiple: originals.rpm, readProperty: originals.rp, deviceSupportsRpm: originals.support });
+			}
+			return calls;
+		};
+		assert.deepEqual(await run(25), { batches: [25, 25, 10], single: 0 });
+		assert.deepEqual(await run(8), { batches: [25, 8, 8, 8, 8, 8, 8, 8, 4], single: 0 });
+		assert.deepEqual(await run(1), { batches: [25, 8], single: LENGTH });
+		// un élément en erreur dans le lot : relu seul
+		const holes = await run(25, (index) => (index === 7 ? { id: 76, index, value: [{ type: 105, value: { errorClass: 2, errorCode: 42 } }] } : { id: 76, index, value: [item(index)] }));
+		assert.equal(holes.single, 1);
+		// index ignoré par l'automate (il renvoie toute la liste) : lecture un par un
+		const ignored = await run(25, () => ({ id: 76, index: 4294967295, value: [item(1), item(2)] }));
+		assert.equal(ignored.single, LENGTH);
+	});
+
 	test("se termine quand l'automate répète le dernier élément au lieu d'une erreur (boucle infinie auparavant)", async () => {
 		const t0 = Date.now();
 		const items = await BacnetUtilities.getItemListByFragment(device("repeat"), { ...DEVICE, instance: 802 });
@@ -77,7 +114,7 @@ describe("Object_List lu par index", () => {
 
 	test("s'interrompt à l'échéance de la requête", async () => {
 		await assert.rejects(
-			runWithRequestContext({ id: "t2", name: "getItemListByFragment", deadline: Date.now() + 400, cancelled: false }, () => BacnetUtilities.getItemListByFragment(device("slow"), { ...DEVICE, instance: 804 })),
+			runWithRequestContext({ id: "t2", name: "getItemListByFragment", deadline: Date.now() + 200, cancelled: false }, () => BacnetUtilities.getItemListByFragment(device("slow"), { ...DEVICE, instance: 804 })),
 			(error: any) => error instanceof RequestCancelledError && error.reason === "timeout",
 		);
 	});

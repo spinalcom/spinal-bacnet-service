@@ -49,8 +49,8 @@ const expectedCount = (name) => sims[name].objects.size + 1; // + l'objet Device
         { key: "slow", deviceId: 804, name: "SIM-SLOW", address: "127.0.0.7", responseDelayMs: 150 },
         { key: "lost", deviceId: 805, name: "SIM-LOST", address: "127.0.0.8" },
     ];
-    for (let _a of cfgs) {
-        const { key } = _a, c = __rest(_a, ["key"]);
+    for (let _b of cfgs) {
+        const { key } = _b, c = __rest(_b, ["key"]);
         const sim = new simulator_1.SimDevice(Object.assign(Object.assign({}, c), { port: PORT }), PORT);
         yield sim.start();
         sims[key] = sim;
@@ -75,6 +75,45 @@ const expectedCount = (name) => sims[name].objects.size + 1; // + l'objet Device
         strict_1.default.equal(last.done, last.total);
         strict_1.default.equal(last.total, expectedCount("normal"));
     }));
+    (0, node_test_1.test)("éléments demandés par lots, lots réduits puis abandonnés si l'automate refuse", () => __awaiter(void 0, void 0, void 0, function* () {
+        const LENGTH = 60;
+        const utils = BacnetUtilities_1.default;
+        const item = (index) => ({ type: 12, value: { type: 0, instance: index } });
+        const run = (maxBatch_1, ...args_1) => __awaiter(void 0, [maxBatch_1, ...args_1], void 0, function* (maxBatch, answer = (index) => ({ id: 76, index, value: [item(index)] })) {
+            const calls = { batches: [], single: 0 };
+            const originals = { rpm: utils.readPropertyMultiple, rp: utils.readProperty, support: utils.deviceSupportsRpm };
+            utils.deviceSupportsRpm = () => __awaiter(void 0, void 0, void 0, function* () { return true; });
+            utils.readPropertyMultiple = (_a_1, _s_1, _b) => __awaiter(void 0, [_a_1, _s_1, _b], void 0, function* (_a, _s, [{ properties }]) {
+                calls.batches.push(properties.length);
+                if (properties.length > maxBatch)
+                    throw new Error("BacnetAbort - Reason:4");
+                return { values: [{ values: properties.map((p) => answer(p.index)) }] };
+            });
+            utils.readProperty = (_a_1, _s_1, _o_1, _p_1, _b) => __awaiter(void 0, [_a_1, _s_1, _o_1, _p_1, _b], void 0, function* (_a, _s, _o, _p, { arrayIndex }) {
+                if (arrayIndex === 0)
+                    return { values: [{ value: LENGTH }] };
+                calls.single++;
+                return { values: [item(arrayIndex)] };
+            });
+            try {
+                const list = yield BacnetUtilities_1.default.getItemListByFragment({ address: "10.0.0.1", deviceId: 1 }, { type: 8, instance: 1 });
+                strict_1.default.deepEqual(list.map((o) => o.value.instance), Array.from({ length: LENGTH }, (_, i) => i + 1), "liste complète et dans l'ordre");
+            }
+            finally {
+                Object.assign(utils, { readPropertyMultiple: originals.rpm, readProperty: originals.rp, deviceSupportsRpm: originals.support });
+            }
+            return calls;
+        });
+        strict_1.default.deepEqual(yield run(25), { batches: [25, 25, 10], single: 0 });
+        strict_1.default.deepEqual(yield run(8), { batches: [25, 8, 8, 8, 8, 8, 8, 8, 4], single: 0 });
+        strict_1.default.deepEqual(yield run(1), { batches: [25, 8], single: LENGTH });
+        // un élément en erreur dans le lot : relu seul
+        const holes = yield run(25, (index) => (index === 7 ? { id: 76, index, value: [{ type: 105, value: { errorClass: 2, errorCode: 42 } }] } : { id: 76, index, value: [item(index)] }));
+        strict_1.default.equal(holes.single, 1);
+        // index ignoré par l'automate (il renvoie toute la liste) : lecture un par un
+        const ignored = yield run(25, () => ({ id: 76, index: 4294967295, value: [item(1), item(2)] }));
+        strict_1.default.equal(ignored.single, LENGTH);
+    }));
     (0, node_test_1.test)("se termine quand l'automate répète le dernier élément au lieu d'une erreur (boucle infinie auparavant)", () => __awaiter(void 0, void 0, void 0, function* () {
         const t0 = Date.now();
         const items = yield BacnetUtilities_1.default.getItemListByFragment(device("repeat"), Object.assign(Object.assign({}, DEVICE), { instance: 802 }));
@@ -91,7 +130,7 @@ const expectedCount = (name) => sims[name].objects.size + 1; // + l'objet Device
         strict_1.default.equal(analog.length, expected);
     }));
     (0, node_test_1.test)("s'interrompt à l'échéance de la requête", () => __awaiter(void 0, void 0, void 0, function* () {
-        yield strict_1.default.rejects((0, requestContext_1.runWithRequestContext)({ id: "t2", name: "getItemListByFragment", deadline: Date.now() + 400, cancelled: false }, () => BacnetUtilities_1.default.getItemListByFragment(device("slow"), Object.assign(Object.assign({}, DEVICE), { instance: 804 }))), (error) => error instanceof requestContext_1.RequestCancelledError && error.reason === "timeout");
+        yield strict_1.default.rejects((0, requestContext_1.runWithRequestContext)({ id: "t2", name: "getItemListByFragment", deadline: Date.now() + 200, cancelled: false }, () => BacnetUtilities_1.default.getItemListByFragment(device("slow"), Object.assign(Object.assign({}, DEVICE), { instance: 804 }))), (error) => error instanceof requestContext_1.RequestCancelledError && error.reason === "timeout");
     }));
 });
 (0, node_test_1.describe)("ordonnanceur des requêtes", () => {

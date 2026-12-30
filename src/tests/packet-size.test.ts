@@ -53,6 +53,8 @@ test("liste d'objets perdue : relue en 1024 octets, puis limite retenue pour cet
 		await BacnetUtilities.readPropertyMultiple("10.0.0.1", null, values(50));
 		assert.deepEqual(client.sizes.slice(2), [OCTETS_1024, OCTETS_1024], "plus de délai perdu ensuite");
 
+		assert.deepEqual(BacnetUtilities.reducedPacketDevices(), [{ address: "10.0.0.1", maxBytes: 1024 }], "signalé dans la santé du service");
+
 		await BacnetUtilities.readPropertyMultiple("10.0.0.2", "", detail(10));
 		assert.deepEqual(client.sizes.slice(4), [undefined, OCTETS_1024], "un autre automate est jugé séparément");
 	});

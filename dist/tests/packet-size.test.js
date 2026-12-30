@@ -95,6 +95,7 @@ const values = (count) => Array.from({ length: count }, (_, instance) => ({ obje
         yield BacnetUtilities_1.default.readPropertyMultiple("10.0.0.1", "", detail(10));
         yield BacnetUtilities_1.default.readPropertyMultiple("10.0.0.1", null, values(50));
         strict_1.default.deepEqual(client.sizes.slice(2), [OCTETS_1024, OCTETS_1024], "plus de délai perdu ensuite");
+        strict_1.default.deepEqual(BacnetUtilities_1.default.reducedPacketDevices(), [{ address: "10.0.0.1", maxBytes: 1024 }], "signalé dans la santé du service");
         yield BacnetUtilities_1.default.readPropertyMultiple("10.0.0.2", "", detail(10));
         strict_1.default.deepEqual(client.sizes.slice(4), [undefined, OCTETS_1024], "un autre automate est jugé séparément");
     }));

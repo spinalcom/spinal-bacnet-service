@@ -9,6 +9,8 @@ export interface IPointStatus {
         overridden: boolean;
         outOfService: boolean;
     };
+    /** Present_Value, lue sur demande */
+    value?: boolean | string | number;
     /** Reliability (0 = aucun défaut détecté) */
     reliability?: number;
     /** libellés des états d'un multi-états : l'état 1 est stateText[0] */
